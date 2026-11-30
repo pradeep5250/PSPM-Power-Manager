@@ -1,0 +1,260 @@
+"""PSPM 2.0 Native Win32 System Tray Service with Instant WM_POWERBROADCAST."""
+
+from __future__ import annotations
+
+import ctypes
+import threading
+import win32api
+import win32con
+import win32gui
+from pathlib import Path
+from typing import Callable, Optional, Tuple
+
+from PIL import Image, ImageDraw
+
+from pspm_config import APP_NAME, BASE_DIR
+from pspm_engine import PSPMEngine
+from pspm_gui import PSPMDashboard
+
+WM_TRAYICON = win32con.WM_USER + 20
+WM_POWERBROADCAST = 0x0218
+PBT_APMPOWERSTATUSCHANGE = 0x000A
+TIMER_ID_POLL = 101
+
+ID_OPEN_DASHBOARD = 1001
+ID_MODE_AUTO = 1002
+ID_MODE_BATTERY = 1003
+ID_MODE_PERFORMANCE = 1004
+ID_RESTORE_DEFAULTS = 1005
+ID_EXIT = 1006
+
+ICON_BATTERY_PATH = BASE_DIR / ".pspm_battery.ico"
+ICON_PERF_PATH = BASE_DIR / ".pspm_perf.ico"
+
+
+def _ensure_icons() -> None:
+    """Generate crisp 32x32 tray icons for Battery (green) and Performance (blue)."""
+    for path, color in ((ICON_BATTERY_PATH, (16, 185, 129)), (ICON_PERF_PATH, (59, 130, 246))):
+        if path.exists():
+            continue
+        img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.ellipse((2, 2, 30, 30), fill=color)
+        # Lightning bolt / power symbol in white
+        draw.polygon([(17, 6), (10, 17), (15, 17), (14, 26), (22, 15), (17, 15)], fill=(255, 255, 255))
+        img.save(path, format="ICO", sizes=[(32, 32), (16, 16)])
+
+
+class PSPMTrayApp:
+    """Runs a hidden Win32 window for instant power events + system tray UI."""
+
+    def __init__(
+        self,
+        engine: PSPMEngine,
+        on_startup_toggle: Optional[Callable[[bool], Tuple[bool, str]]] = None,
+        is_startup_enabled: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        self.engine = engine
+        self.dashboard = PSPMDashboard(
+            engine=engine,
+            on_mode_change=lambda _: self._update_tray_icon(),
+            on_startup_toggle=on_startup_toggle,
+            is_startup_enabled=is_startup_enabled,
+        )
+        self.hwnd: Optional[int] = None
+        self._hicon_battery: Optional[int] = None
+        self._hicon_perf: Optional[int] = None
+        self._tray_added: bool = False
+        self._msg_taskbar_created: int = win32gui.RegisterWindowMessage("TaskbarCreated")
+
+    def _load_hicon(self, path: Path) -> int:
+        return win32gui.LoadImage(
+            0, str(path), win32con.IMAGE_ICON, 0, 0,
+            win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE,
+        )
+
+    def _get_current_hicon(self) -> int:
+        if self.engine.active_profile == "battery":
+            return self._hicon_battery or 0
+        return self._hicon_perf or 0
+
+    def _get_tooltip(self) -> str:
+        ac, pct, _ = self.engine.get_power_status()
+        hz, _ = self.engine.get_display_info()
+        prof = (self.engine.active_profile or "auto").title()
+        src = "AC" if ac else "Battery"
+        tip = f"{APP_NAME}: {prof} ({src} {pct}% | {hz}Hz)"
+        return tip[:127]
+
+    def _add_tray_icon(self) -> None:
+        if not self.hwnd or self._tray_added:
+            return
+        nid = (
+            self.hwnd,
+            0,
+            win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP,
+            WM_TRAYICON,
+            self._get_current_hicon(),
+            self._get_tooltip(),
+        )
+        try:
+            win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
+            self._tray_added = True
+        except Exception as exc:
+            self.engine._log_event(f"Tray icon unavailable in current session: {exc}", "warning")
+
+    def _update_tray_icon(self) -> None:
+        if not self.hwnd:
+            return
+        if not self._tray_added:
+            self._add_tray_icon()
+            return
+        nid = (
+            self.hwnd,
+            0,
+            win32gui.NIF_ICON | win32gui.NIF_TIP,
+            WM_TRAYICON,
+            self._get_current_hicon(),
+            self._get_tooltip(),
+        )
+        try:
+            win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, nid)
+        except Exception:
+            self._tray_added = False
+
+    def _show_menu(self) -> None:
+        menu = win32gui.CreatePopupMenu()
+        policy = self.engine.settings.mode_policy
+
+        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_OPEN_DASHBOARD, "Open PSPM 2.0 Dashboard")
+        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if policy == "auto" else 0),
+            ID_MODE_AUTO,
+            "Auto Mode (Charger Detection)",
+        )
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if policy == "battery" else 0),
+            ID_MODE_BATTERY,
+            "Force Battery Mode (60Hz)",
+        )
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if policy == "performance" else 0),
+            ID_MODE_PERFORMANCE,
+            "Force Performance Mode (120Hz)",
+        )
+        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_RESTORE_DEFAULTS, "Restore Windows Defaults")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_EXIT, "Exit PSPM 2.0")
+
+        pos = win32gui.GetCursorPos()
+        win32gui.SetForegroundWindow(self.hwnd)
+        win32gui.TrackPopupMenu(
+            menu,
+            win32con.TPM_LEFTALIGN | win32con.TPM_BOTTOMALIGN,
+            pos[0],
+            pos[1],
+            0,
+            self.hwnd,
+            None,
+        )
+        win32gui.PostMessage(self.hwnd, win32con.WM_NULL, 0, 0)
+        win32gui.DestroyMenu(menu)
+
+    def _open_dashboard_async(self) -> None:
+        threading.Thread(target=self.dashboard.show, daemon=True).start()
+
+    def _wnd_proc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if msg == self._msg_taskbar_created:
+            self._tray_added = False
+            self._add_tray_icon()
+            return 0
+
+        if msg == WM_POWERBROADCAST and wparam == PBT_APMPOWERSTATUSCHANGE:
+            self.engine.evaluate_and_apply()
+            self._update_tray_icon()
+            return 1
+
+        if msg == win32con.WM_TIMER and wparam == TIMER_ID_POLL:
+            self.engine.evaluate_and_apply()
+            self._update_tray_icon()
+            return 0
+
+        if msg == WM_TRAYICON:
+            if lparam == win32con.WM_RBUTTONUP:
+                self._show_menu()
+            elif lparam == win32con.WM_LBUTTONDBLCLK:
+                self._open_dashboard_async()
+            return 0
+
+        if msg == win32con.WM_COMMAND:
+            cmd = win32api.LOWORD(wparam)
+            if cmd == ID_OPEN_DASHBOARD:
+                self._open_dashboard_async()
+            elif cmd == ID_MODE_AUTO:
+                self.engine.settings.mode_policy = "auto"
+                self.engine.settings.save()
+                self.engine.evaluate_and_apply(force=True)
+                self._update_tray_icon()
+            elif cmd == ID_MODE_BATTERY:
+                self.engine.settings.mode_policy = "battery"
+                self.engine.settings.save()
+                self.engine.evaluate_and_apply(force=True)
+                self._update_tray_icon()
+            elif cmd == ID_MODE_PERFORMANCE:
+                self.engine.settings.mode_policy = "performance"
+                self.engine.settings.save()
+                self.engine.evaluate_and_apply(force=True)
+                self._update_tray_icon()
+            elif cmd == ID_RESTORE_DEFAULTS:
+                self.engine.settings.mode_policy = "auto"
+                self.engine.settings.save()
+                self.engine.restore_windows_defaults()
+                self._update_tray_icon()
+            elif cmd == ID_EXIT:
+                win32gui.DestroyWindow(hwnd)
+            return 0
+
+        if msg == win32con.WM_DESTROY:
+            ctypes.windll.user32.KillTimer(hwnd, TIMER_ID_POLL)
+            try:
+                win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (hwnd, 0))
+            except Exception:
+                pass
+            self.engine.restore_background_processes()
+            win32gui.PostQuitMessage(0)
+            return 0
+
+        return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+    def run(self) -> None:
+        _ensure_icons()
+        self._hicon_battery = self._load_hicon(ICON_BATTERY_PATH)
+        self._hicon_perf = self._load_hicon(ICON_PERF_PATH)
+
+        # Apply initial profile immediately
+        self.engine.evaluate_and_apply(force=True)
+
+        wc = win32gui.WNDCLASS()
+        wc.hInstance = win32api.GetModuleHandle(None)
+        wc.lpszClassName = "PSPM2TrayWindow"
+        wc.lpfnWndProc = self._wnd_proc
+        class_atom = win32gui.RegisterClass(wc)
+
+        self.hwnd = win32gui.CreateWindow(
+            class_atom,
+            "PSPM 2.0",
+            0,
+            0, 0, 0, 0,
+            0, 0, wc.hInstance, None,
+        )
+
+        self._add_tray_icon()
+
+        poll_ms = int(max(2.0, self.engine.settings.poll_interval_seconds) * 1000)
+        ctypes.windll.user32.SetTimer(self.hwnd, TIMER_ID_POLL, poll_ms, None)
+
+        win32gui.PumpMessages()
