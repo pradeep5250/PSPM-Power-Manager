@@ -167,6 +167,13 @@ class PSPMTrayApp:
     def _open_dashboard_async(self) -> None:
         threading.Thread(target=self.dashboard.show, daemon=True).start()
 
+    def _evaluate_async(self, force: bool = False) -> None:
+        def _worker() -> None:
+            self.engine.evaluate_and_apply(force=force)
+            self._update_tray_icon()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _wnd_proc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         if msg == self._msg_taskbar_created:
             self._tray_added = False
@@ -174,13 +181,11 @@ class PSPMTrayApp:
             return 0
 
         if msg == WM_POWERBROADCAST and wparam == PBT_APMPOWERSTATUSCHANGE:
-            self.engine.evaluate_and_apply()
-            self._update_tray_icon()
+            self._evaluate_async()
             return 1
 
         if msg == win32con.WM_TIMER and wparam == TIMER_ID_POLL:
-            self.engine.evaluate_and_apply()
-            self._update_tray_icon()
+            self._evaluate_async()
             return 0
 
         if msg == WM_TRAYICON:

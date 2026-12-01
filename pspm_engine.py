@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import subprocess
+import threading
 import time
 import winreg
 from ctypes import wintypes
@@ -62,6 +63,8 @@ PROCTHROTTLEMIN = "893dee8e-2bef-41e0-89c6-b55d0929964c"
 PROCTHROTTLEMAX = "bc5038f7-23e0-4960-96da-33abaf5935ec"
 SUB_ENERGYSAVER = "de830923-a562-41af-a086-e3a2c6bad2da"
 ESBATTTHRESHOLD = "e69653ca-cf7f-4f05-aa73-cb833fa90ad4"
+SUB_PCIEXPRESS = "501a4d13-42af-4429-9fd1-a8218c268e20"
+ASPM = "ee12f906-d277-404b-b6da-e5fa1a576df5"
 
 DIRECTX_GPU_PREF_KEY = r"Software\Microsoft\DirectX\UserGpuPreferences"
 
@@ -227,6 +230,8 @@ class PSPMEngine:
         self.recent_events: List[str] = []
         self._last_switch_ts: float = 0.0
         self._anti_lag_boosted: bool = False
+        self._anti_lag_ts: float = 0.0
+        self._lock = threading.Lock()
         self._gpu_monitor = GPULoadMonitor()
         self._capture_initial_backup()
 
@@ -390,6 +395,11 @@ class PSPMEngine:
                 "powercfg", "/setdcvalueindex", SCHEME_BALANCED,
                 SUB_ENERGYSAVER, ESBATTTHRESHOLD, threshold,
             ])
+            # Moderate PCIe power savings (1) instead of Maximum (2) to prevent NVMe/GPU wake stutters
+            _run_hidden([
+                "powercfg", "/setdcvalueindex", SCHEME_BALANCED,
+                SUB_PCIEXPRESS, ASPM, "1",
+            ])
         else:
             _run_hidden([
                 "powercfg", "/setacvalueindex", SCHEME_BALANCED,
@@ -402,6 +412,10 @@ class PSPMEngine:
             _run_hidden([
                 "powercfg", "/setdcvalueindex", SCHEME_BALANCED,
                 SUB_ENERGYSAVER, ESBATTTHRESHOLD, "20",
+            ])
+            _run_hidden([
+                "powercfg", "/setacvalueindex", SCHEME_BALANCED,
+                SUB_PCIEXPRESS, ASPM, "0",
             ])
         _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
 
@@ -551,46 +565,60 @@ class PSPMEngine:
         return "performance" if ac else "battery"
 
     def evaluate_and_apply(self, force: bool = False) -> str:
-        target = self.resolve_target_profile()
-        now = time.monotonic()
+        if not self._lock.acquire(blocking=False):
+            return self.active_profile or self.resolve_target_profile()
+        try:
+            target = self.resolve_target_profile()
+            now = time.monotonic()
 
-        if not force:
-            if target == self.active_profile:
-                # Ensure refresh rate matches target (retries if a prior switch was blocked during driver transition)
-                desired_hz = (
-                    self.settings.battery_refresh_hz
-                    if target == "battery"
-                    else self.settings.performance_refresh_hz
-                )
-                cur_hz, _ = self.get_display_info()
-                if cur_hz != desired_hz:
-                    self.set_refresh_rate(desired_hz)
-                if target == "battery":
-                    self._check_anti_lag_boost()
-                    self.apply_background_policy("battery")
-                return target
-            if (now - self._last_switch_ts) < self.settings.debounce_seconds:
-                return self.active_profile or target
+            if not force:
+                if target == self.active_profile:
+                    desired_hz = (
+                        self.settings.battery_refresh_hz
+                        if target == "battery"
+                        else self.settings.performance_refresh_hz
+                    )
+                    cur_hz, _ = self.get_display_info()
+                    if cur_hz != desired_hz:
+                        self.set_refresh_rate(desired_hz)
+                    if target == "battery":
+                        self._check_anti_lag_boost()
+                        self.apply_background_policy("battery")
+                    return target
+                if (now - self._last_switch_ts) < self.settings.debounce_seconds:
+                    return self.active_profile or target
 
-        self._apply_profile(target)
-        self._last_switch_ts = now
-        return target
+            self._apply_profile(target)
+            self._last_switch_ts = now
+            return target
+        finally:
+            self._lock.release()
 
     def _check_anti_lag_boost(self) -> None:
-        """Use Best Power Efficiency only when battery is low (<=25%) and system is idle; otherwise keep Balanced for zero-lag UI."""
+        """Boost to Best Performance on battery when Intel iGPU (>=70%) or CPU (>=80%) spikes to prevent UI/IDE lag."""
         _, pct, _ = self.get_power_status()
         gpu_load = self._gpu_monitor.get_peak_3d_load()
         cpu_load = psutil.cpu_percent(interval=0.0)
-        if pct <= 25 and gpu_load < 35.0 and cpu_load < 45.0:
+        now = time.monotonic()
+
+        if gpu_load >= 70.0 or cpu_load >= 80.0:
             if not self._anti_lag_boosted:
                 self._anti_lag_boosted = True
-                self.set_overlay_guid(OVERLAY_POWER_EFFICIENCY)
-                self._log_event(f"Low battery ({pct}%) & idle -> Best Power Efficiency")
-        else:
-            if self._anti_lag_boosted or self.get_overlay_guid() == OVERLAY_POWER_EFFICIENCY:
+                self.set_overlay_guid(OVERLAY_BEST_PERFORMANCE)
+                self._log_event(f"Anti-Lag Boost ON (GPU {gpu_load:.0f}% / CPU {cpu_load:.0f}%) -> Best Performance")
+            self._anti_lag_ts = now
+        elif self._anti_lag_boosted:
+            if (now - self._anti_lag_ts) >= 15.0 and gpu_load < 45.0 and cpu_load < 55.0:
                 self._anti_lag_boosted = False
+                target_ov = OVERLAY_POWER_EFFICIENCY if pct <= 25 else OVERLAY_BALANCED
+                self.set_overlay_guid(target_ov)
+                self._log_event("Anti-Lag Boost OFF -> Balanced Power Mode")
+        elif pct <= 25 and gpu_load < 35.0 and cpu_load < 45.0:
+            if self.get_overlay_guid() != OVERLAY_POWER_EFFICIENCY:
+                self.set_overlay_guid(OVERLAY_POWER_EFFICIENCY)
+        else:
+            if self.get_overlay_guid() == OVERLAY_POWER_EFFICIENCY:
                 self.set_overlay_guid(OVERLAY_BALANCED)
-                self._log_event("Balanced Power Mode active for smooth UI & Intel iGPU")
 
     def _apply_profile(self, profile: str) -> None:
         self._log_event(f"Activating {profile.upper()} Mode...")

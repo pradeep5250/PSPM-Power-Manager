@@ -76,6 +76,12 @@ PROTECTED_PROCESSES: Set[str] = {
     "oneapp.igcc.winservice.exe",
     "dell.techhub.exe",
     "supportassistagent.exe",
+    "antigravity.exe",
+    "code.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "firefox.exe",
     "python.exe",
     "pythonw.exe",
 }
