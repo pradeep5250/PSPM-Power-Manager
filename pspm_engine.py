@@ -395,10 +395,10 @@ class PSPMEngine:
                 "powercfg", "/setdcvalueindex", SCHEME_BALANCED,
                 SUB_ENERGYSAVER, ESBATTTHRESHOLD, threshold,
             ])
-            # Moderate PCIe power savings (1) instead of Maximum (2) to prevent NVMe/GPU wake stutters
+            # Keep PCIe ASPM Off (0) so NVMe SSD and GPU never stutter on wake in Battery Mode
             _run_hidden([
                 "powercfg", "/setdcvalueindex", SCHEME_BALANCED,
-                SUB_PCIEXPRESS, ASPM, "1",
+                SUB_PCIEXPRESS, ASPM, "0",
             ])
         else:
             _run_hidden([
@@ -439,30 +439,37 @@ class PSPMEngine:
         return "Intel Iris Xe + RTX 3050 (Idle / D3Cold)"
 
     def _apply_gpu_preference(self, mode: str) -> None:
-        """Keep Hybrid Graphics responsive without trapping apps on Intel iGPU."""
-        everyday_apps = self._discover_everyday_browser_paths()
-        if not everyday_apps:
-            return
+        """Assign NVIDIA RTX 3050 (GpuPreference=2) to CapCut; remove forced GPU overrides from browsers to prevent Optimus lag."""
+        import os
         try:
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, DIRECTX_GPU_PREF_KEY) as key:
-                for exe_path in everyday_apps:
+                # Remove forced browser GPU preferences so Windows Optimus doesn't stall Chrome/Brave waking RTX 3050 on battery
+                for browser_exe in (
+                    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                ):
                     try:
-                        winreg.DeleteValue(key, exe_path)
+                        winreg.DeleteValue(key, browser_exe)
                     except FileNotFoundError:
                         pass
+
+                for exe_path in self._discover_nvidia_gpu_apps():
+                    winreg.SetValueEx(key, exe_path, 0, winreg.REG_SZ, "GpuPreference=2;")
         except Exception as exc:
-            self._log_event(f"GPU preference cleanup skipped: {exc}", "warning")
+            self._log_event(f"GPU preference update skipped: {exc}", "warning")
 
     @staticmethod
-    def _discover_everyday_browser_paths() -> List[str]:
-        candidates = [
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files\Mozilla Firefox\firefox.exe",
-            r"C:\Users\DELL\AppData\Local\Programs\Microsoft VS Code\Code.exe",
-        ]
+    def _discover_nvidia_gpu_apps() -> List[str]:
         import os
-        return [p for p in candidates if os.path.exists(p)]
+        from pathlib import Path
+
+        paths: List[str] = []
+        capcut_root = Path(os.environ.get("LOCALAPPDATA", "")) / "CapCut" / "Apps"
+        if capcut_root.exists():
+            for exe in capcut_root.rglob("CapCut.exe"):
+                paths.append(str(exe))
+        return paths
 
     # ------------------------------------------------------------------
     # Background Activity Management (Windows 11 EcoQoS)
@@ -595,38 +602,25 @@ class PSPMEngine:
             self._lock.release()
 
     def _check_anti_lag_boost(self) -> None:
-        """Boost to Best Performance on battery when Intel iGPU (>=70%) or CPU (>=80%) spikes to prevent UI/IDE lag."""
+        """Keep Battery Mode lag-free: use Best Performance above 15% battery so P-cores and Intel iGPU never stall."""
         _, pct, _ = self.get_power_status()
-        gpu_load = self._gpu_monitor.get_peak_3d_load()
-        cpu_load = psutil.cpu_percent(interval=0.0)
-        now = time.monotonic()
-
-        if gpu_load >= 70.0 or cpu_load >= 80.0:
-            if not self._anti_lag_boosted:
-                self._anti_lag_boosted = True
-                self.set_overlay_guid(OVERLAY_BEST_PERFORMANCE)
-                self._log_event(f"Anti-Lag Boost ON (GPU {gpu_load:.0f}% / CPU {cpu_load:.0f}%) -> Best Performance")
-            self._anti_lag_ts = now
-        elif self._anti_lag_boosted:
-            if (now - self._anti_lag_ts) >= 15.0 and gpu_load < 45.0 and cpu_load < 55.0:
-                self._anti_lag_boosted = False
-                target_ov = OVERLAY_POWER_EFFICIENCY if pct <= 25 else OVERLAY_BALANCED
-                self.set_overlay_guid(target_ov)
-                self._log_event("Anti-Lag Boost OFF -> Balanced Power Mode")
-        elif pct <= 25 and gpu_load < 35.0 and cpu_load < 45.0:
+        if pct <= 15:
             if self.get_overlay_guid() != OVERLAY_POWER_EFFICIENCY:
                 self.set_overlay_guid(OVERLAY_POWER_EFFICIENCY)
+                self._log_event(f"Critical battery ({pct}%) -> Best Power Efficiency")
         else:
-            if self.get_overlay_guid() == OVERLAY_POWER_EFFICIENCY:
-                self.set_overlay_guid(OVERLAY_BALANCED)
+            if self.get_overlay_guid() != OVERLAY_BEST_PERFORMANCE:
+                self.set_overlay_guid(OVERLAY_BEST_PERFORMANCE)
+                self._log_event("Zero-Lag Battery Mode -> Best Performance overlay")
 
     def _apply_profile(self, profile: str) -> None:
         self._log_event(f"Activating {profile.upper()} Mode...")
         self._anti_lag_boosted = False
         if profile == "battery":
+            self.restore_background_processes()
             self.set_refresh_rate(self.settings.battery_refresh_hz)
             _, pct, _ = self.get_power_status()
-            self.set_overlay_guid(OVERLAY_POWER_EFFICIENCY if pct <= 25 else OVERLAY_BALANCED)
+            self.set_overlay_guid(OVERLAY_POWER_EFFICIENCY if pct <= 15 else OVERLAY_BEST_PERFORMANCE)
             self._configure_powercfg_profile("battery")
             self._apply_gpu_preference("battery")
             self.apply_background_policy("battery")

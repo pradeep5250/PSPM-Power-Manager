@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Tuple
@@ -14,6 +15,7 @@ from pspm_gui import PSPMDashboard
 from pspm_tray import PSPMTrayApp
 
 STARTUP_VBS_NAME = "PSPM2_AutoStart.vbs"
+TASK_NAME = "PSPM2_AutoStart"
 
 
 def _get_startup_vbs_path() -> Path:
@@ -31,21 +33,41 @@ def set_startup_enabled(enable: bool) -> Tuple[bool, str]:
         if enable:
             if getattr(sys, "frozen", False):
                 cmd_line = f'"""{sys.executable}"" --tray"'
+                task_tr = f'"{sys.executable}" --tray'
             else:
                 pythonw = Path(sys.executable).with_name("pythonw.exe")
                 exe = str(pythonw if pythonw.exists() else Path(sys.executable))
                 main_py = str(BASE_DIR / "pspm_main.py")
                 cmd_line = f'"""{exe}"" ""{main_py}"" --tray"'
+                task_tr = f'"{exe}" "{main_py}" --tray'
             vbs_content = (
+                "WScript.Sleep 3000\n"
                 'Set WshShell = CreateObject("WScript.Shell")\n'
                 f'WshShell.Run {cmd_line}, 0, False\n'
             )
             vbs_path.parent.mkdir(parents=True, exist_ok=True)
             vbs_path.write_text(vbs_content, encoding="utf-8")
+
+            # Also register Windows Task Scheduler OnLogon task for reliable boot/restart launch
+            subprocess.run(
+                [
+                    "schtasks", "/Create", "/F",
+                    "/TN", TASK_NAME,
+                    "/SC", "ONLOGON",
+                    "/TR", task_tr,
+                ],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
             return True, f"Auto-start enabled at:\n{vbs_path}"
         else:
             if vbs_path.exists():
                 vbs_path.unlink()
+            subprocess.run(
+                ["schtasks", "/Delete", "/F", "/TN", TASK_NAME],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
             return True, "Auto-start disabled."
     except Exception as exc:
         return False, f"Failed to update startup setting: {exc}"

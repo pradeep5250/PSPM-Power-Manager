@@ -82,6 +82,7 @@ PROTECTED_PROCESSES: Set[str] = {
     "msedge.exe",
     "brave.exe",
     "firefox.exe",
+    "capcut.exe",
     "python.exe",
     "pythonw.exe",
 }
@@ -90,10 +91,6 @@ PROTECTED_PROCESSES: Set[str] = {
 # (only throttled when not in the foreground)
 DEFAULT_THROTTLE_CANDIDATES: List[str] = [
     "onedrive.exe",
-    "teams.exe",
-    "ms-teams.exe",
-    "discord.exe",
-    "spotify.exe",
     "steam.exe",
     "steamwebhelper.exe",
     "epicgameslauncher.exe",
@@ -105,14 +102,6 @@ DEFAULT_THROTTLE_CANDIDATES: List[str] = [
     "adobeupdateservice.exe",
     "creative cloud.exe",
     "ccxprocess.exe",
-    "dropbox.exe",
-    "googledrivesync.exe",
-    "phoneexperiencehost.exe",
-    "yourphone.exe",
-    "widgets.exe",
-    "widgetservice.exe",
-    "gamebar.exe",
-    "xboxappservices.exe",
 ]
 
 
@@ -121,12 +110,12 @@ class PSPMSettings:
     mode_policy: str = "auto"  # "auto" | "battery" | "performance"
     battery_refresh_hz: int = 60
     performance_refresh_hz: int = 120
-    battery_cpu_min_pct: int = 5
+    battery_cpu_min_pct: int = 20
     battery_cpu_max_pct: int = 100
     performance_cpu_min_pct: int = 5
     performance_cpu_max_pct: int = 100
     enable_battery_saver_on_dc: bool = False
-    manage_background_ecoqos: bool = True
+    manage_background_ecoqos: bool = False
     manage_gpu_preferences: bool = True
     debounce_seconds: float = 1.5
     poll_interval_seconds: float = 5.0

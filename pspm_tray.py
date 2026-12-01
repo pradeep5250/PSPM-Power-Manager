@@ -19,7 +19,10 @@ from pspm_gui import PSPMDashboard
 WM_TRAYICON = win32con.WM_USER + 20
 WM_POWERBROADCAST = 0x0218
 PBT_APMPOWERSTATUSCHANGE = 0x000A
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
 TIMER_ID_POLL = 101
+TIMER_ID_BOOT_CHECK = 102
 
 ID_OPEN_DASHBOARD = 1001
 ID_MODE_AUTO = 1002
@@ -180,9 +183,18 @@ class PSPMTrayApp:
             self._add_tray_icon()
             return 0
 
-        if msg == WM_POWERBROADCAST and wparam == PBT_APMPOWERSTATUSCHANGE:
-            self._evaluate_async()
+        if msg == WM_POWERBROADCAST and wparam in (
+            PBT_APMPOWERSTATUSCHANGE,
+            PBT_APMRESUMESUSPEND,
+            PBT_APMRESUMEAUTOMATIC,
+        ):
+            self._evaluate_async(force=(wparam != PBT_APMPOWERSTATUSCHANGE))
             return 1
+
+        if msg == win32con.WM_TIMER and wparam == TIMER_ID_BOOT_CHECK:
+            ctypes.windll.user32.KillTimer(hwnd, TIMER_ID_BOOT_CHECK)
+            self._evaluate_async(force=True)
+            return 0
 
         if msg == win32con.WM_TIMER and wparam == TIMER_ID_POLL:
             self._evaluate_async()
@@ -261,5 +273,6 @@ class PSPMTrayApp:
 
         poll_ms = int(max(2.0, self.engine.settings.poll_interval_seconds) * 1000)
         ctypes.windll.user32.SetTimer(self.hwnd, TIMER_ID_POLL, poll_ms, None)
+        ctypes.windll.user32.SetTimer(self.hwnd, TIMER_ID_BOOT_CHECK, 3500, None)
 
         win32gui.PumpMessages()
