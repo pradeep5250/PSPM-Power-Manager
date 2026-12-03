@@ -110,13 +110,14 @@ class PSPMSettings:
     mode_policy: str = "auto"  # "auto" | "battery" | "performance"
     battery_refresh_hz: int = 60
     performance_refresh_hz: int = 120
-    battery_cpu_min_pct: int = 20
+    battery_cpu_min_pct: int = 5
     battery_cpu_max_pct: int = 100
     performance_cpu_min_pct: int = 5
     performance_cpu_max_pct: int = 100
     enable_battery_saver_on_dc: bool = False
     manage_background_ecoqos: bool = False
     manage_gpu_preferences: bool = True
+    browsers_on_nvidia_gpu: bool = False
     debounce_seconds: float = 1.5
     poll_interval_seconds: float = 5.0
     throttle_candidates: List[str] = field(

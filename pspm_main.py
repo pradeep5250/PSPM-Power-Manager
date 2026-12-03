@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,43 @@ from pspm_tray import PSPMTrayApp
 
 STARTUP_VBS_NAME = "PSPM2_AutoStart.vbs"
 TASK_NAME = "PSPM2_AutoStart"
+PID_FILE = BASE_DIR / ".pspm.pid"
+
+
+def _stop_previous_tray_instance() -> None:
+    """Terminate ALL older PSPM 2.0 tray processes so two instances never fight over power modes."""
+    import psutil
+
+    my_pid = os.getpid()
+    killed_pids = set()
+
+    if PID_FILE.exists():
+        try:
+            old_pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+            if old_pid > 0 and old_pid != my_pid and psutil.pid_exists(old_pid):
+                psutil.Process(old_pid).terminate()
+                killed_pids.add(old_pid)
+        except Exception:
+            pass
+
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            pid = proc.info["pid"]
+            if pid == my_pid or pid in killed_pids:
+                continue
+            name = (proc.info["name"] or "").lower()
+            cmd = " ".join(proc.info["cmdline"] or []).lower()
+            if ("pspm_main.py" in cmd and "--tray" in cmd) or (name == "pspm2.exe" and "--tray" in cmd):
+                proc.terminate()
+        except Exception:
+            pass
+
+
+def _write_tray_pid() -> None:
+    try:
+        PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _get_startup_vbs_path() -> Path:
@@ -127,6 +165,8 @@ def main() -> int:
         return 0
 
     # Default: System Tray service
+    _stop_previous_tray_instance()
+    _write_tray_pid()
     tray = PSPMTrayApp(
         engine=engine,
         on_startup_toggle=set_startup_enabled,

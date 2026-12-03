@@ -158,6 +158,15 @@ class PSPMDashboard:
             )
             self.startup_btn.pack(side=tk.RIGHT)
 
+        self.browser_gpu_btn = tk.Button(
+            row2,
+            text=self._browser_gpu_label(),
+            bg="#1E40AF" if self.engine.settings.browsers_on_nvidia_gpu else "#374151",
+            fg="white", relief="flat", padx=10, pady=4, font=("Segoe UI", 9),
+            command=self._toggle_browser_gpu,
+        )
+        self.browser_gpu_btn.pack(side=tk.RIGHT, padx=(0, 6))
+
         # Activity Log
         ttk.Label(main, text="Recent Activity Log", style="Sub.TLabel").pack(anchor="w", pady=(0, 4))
         self.log_box = tk.Text(
@@ -181,6 +190,26 @@ class PSPMDashboard:
         self._update_once()
         messagebox.showinfo("PSPM 2.0", "Windows default power, display, and process settings restored.")
 
+    def _browser_gpu_label(self) -> str:
+        state = "ON" if self.engine.settings.browsers_on_nvidia_gpu else "OFF"
+        return f"Chrome/Brave -> RTX 3050: {state}"
+
+    def _toggle_browser_gpu(self) -> None:
+        new_val = not self.engine.settings.browsers_on_nvidia_gpu
+        self.engine.settings.browsers_on_nvidia_gpu = new_val
+        self.engine.settings.save()
+        self.engine._gpu_pref_initialized = False
+        self.engine._apply_gpu_preference(self.engine.active_profile or "battery")
+        self.browser_gpu_btn.config(
+            text=self._browser_gpu_label(),
+            bg="#1E40AF" if new_val else "#374151",
+        )
+        messagebox.showinfo(
+            "PSPM 2.0",
+            f"Chrome & Brave RTX 3050 assignment is now {'ON' if new_val else 'OFF'}.\n"
+            "Restart Chrome/Brave for Windows to apply the GPU change.",
+        )
+
     def _toggle_startup(self) -> None:
         if not (self.on_startup_toggle and self.is_startup_enabled):
             return
@@ -201,7 +230,10 @@ class PSPMDashboard:
         self.vars["profile"].set(f"{snap.active_profile.upper()} MODE")
         self.vars["refresh"].set(f"{snap.refresh_hz} Hz (Supported: {', '.join(map(str, snap.supported_hz))})")
         self.vars["overlay"].set(snap.overlay_name)
-        self.vars["cpu"].set(f"{snap.cpu_percent:.0f}%  |  {snap.cpu_freq_mhz:.0f} MHz")
+        cpu_str = f"{snap.cpu_percent:.0f}%  |  {snap.cpu_freq_mhz:.0f} MHz"
+        if snap.cpu_freq_mhz > 0 and snap.cpu_freq_mhz < 900 and snap.cpu_percent >= 20:
+            cpu_str += "  [EC PROCHOT! Plug AC]"
+        self.vars["cpu"].set(cpu_str)
         self.vars["gpu"].set(snap.gpu_summary)
         self.vars["ecoqos"].set(f"{snap.throttled_count} background app(s) throttled")
         self.vars["policy"].set(snap.mode_policy.upper())

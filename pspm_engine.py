@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import subprocess
 import threading
 import time
@@ -65,6 +66,35 @@ SUB_ENERGYSAVER = "de830923-a562-41af-a086-e3a2c6bad2da"
 ESBATTTHRESHOLD = "e69653ca-cf7f-4f05-aa73-cb833fa90ad4"
 SUB_PCIEXPRESS = "501a4d13-42af-4429-9fd1-a8218c268e20"
 ASPM = "ee12f906-d277-404b-b6da-e5fa1a576df5"
+
+# Hardware-level anti-lag powercfg GUIDs (verified on Dell G15 5530)
+CPMINCORES = "0cc5b647-c1df-4637-891a-dec35c318583"
+CPMINCORES_P = "0cc5b647-c1df-4637-891a-dec35c318584"
+PERFINCTHRESH = "06cadf0e-64ed-448a-8927-ce7bf90eb35d"
+PERFINCTHRESH_P = "06cadf0e-64ed-448a-8927-ce7bf90eb35e"
+PERFEPP = "36687f9e-e3a5-4dbf-b1dc-15eb381c6863"
+PERFEPP_P = "36687f9e-e3a5-4dbf-b1dc-15eb381c6864"
+PERFEPP_2 = "36687f9e-e3a5-4dbf-b1dc-15eb381c6865"
+PROCFREQMAX = "75b0ae3f-bce0-45a7-8c89-c9611c25e100"
+PROCFREQMAX_1 = "75b0ae3f-bce0-45a7-8c89-c9611c25e101"
+PROCFREQMAX_2 = "75b0ae3f-bce0-45a7-8c89-c9611c25e102"
+PERFBOOSTMODE = "be337238-0d82-4146-a960-4f3749d470c7"
+ALLOW_THROTTLE = "3b04d4fd-1cc7-4f23-ab1c-d1337819c4bb"
+
+SUB_WIFI = "19cbb8fa-5279-450e-9fac-8a3d5fedd0c1"
+WIFI_POWER_SAVE = "12bbebe6-58d6-4636-95bb-3217ef867c1a"
+
+SUB_GRAPHICS = "5fb4938d-1ee8-4b0f-9a3c-5036b0ab995c"
+GPU_PREF_POLICY = "dd848b2a-8a5d-4451-9ae2-39cd41658f6c"
+
+SUB_IE = "02f815b5-a5cf-4c84-bf20-649d1f75d3d8"
+JS_TIMER_FREQ = "4c793e7d-a264-42e1-87d3-7a0d2f523ccd"
+
+SUB_DISK = "0012ee47-9041-4b5d-9b77-535fba8b1442"
+NVME_IDLE_TIMEOUT = "d639518a-e56d-4345-8af2-b9f32fb26109"
+NVME_LATENCY_TOL = "fc95af4d-40e7-4b6d-835a-56d131dbc80e"
+NVME_APST_OP = "7f68c523-7536-4a79-b339-0ba0998f5dc4"
+DISK_BURST_IGNORE = "80e3c60e-bb94-4ad8-bbe0-0d3195efc663"
 
 DIRECTX_GPU_PREF_KEY = r"Software\Microsoft\DirectX\UserGpuPreferences"
 
@@ -188,8 +218,15 @@ class PDH_FMT_COUNTERVALUE_DOUBLE(ctypes.Structure):
     ]
 
 
+class PDH_FMT_COUNTERVALUE_ITEM_W(ctypes.Structure):
+    _fields_ = [
+        ("szName", wintypes.LPWSTR),
+        ("FmtValue", PDH_FMT_COUNTERVALUE_DOUBLE),
+    ]
+
+
 class GPULoadMonitor:
-    """Lightweight Windows PDH monitor for GPU 3D engine utilization."""
+    """Lightweight Windows PDH monitor for peak GPU 3D engine utilization."""
 
     def __init__(self) -> None:
         self._pdh = ctypes.windll.pdh
@@ -211,10 +248,27 @@ class GPULoadMonitor:
         try:
             if self._pdh.PdhCollectQueryData(self._query) != 0:
                 return 0.0
-            val = PDH_FMT_COUNTERVALUE_DOUBLE()
-            # 0x00000200 = PDH_FMT_DOUBLE
-            if self._pdh.PdhGetFormattedCounterValue(self._counter, 0x00000200, None, ctypes.byref(val)) == 0:
-                return max(0.0, min(100.0, float(val.doubleValue)))
+            buf_size = wintypes.DWORD(0)
+            item_count = wintypes.DWORD(0)
+            # 0x00000200 = PDH_FMT_DOUBLE; first call gets required buffer size
+            self._pdh.PdhGetFormattedCounterArrayW(
+                self._counter, 0x00000200, ctypes.byref(buf_size), ctypes.byref(item_count), None
+            )
+            if buf_size.value == 0:
+                return 0.0
+            buf = (ctypes.c_ubyte * buf_size.value)()
+            res = self._pdh.PdhGetFormattedCounterArrayW(
+                self._counter, 0x00000200, ctypes.byref(buf_size), ctypes.byref(item_count), ctypes.byref(buf)
+            )
+            if res != 0 or item_count.value == 0:
+                return 0.0
+            items = ctypes.cast(buf, ctypes.POINTER(PDH_FMT_COUNTERVALUE_ITEM_W))
+            total = 0.0
+            for i in range(item_count.value):
+                val = items[i].FmtValue.doubleValue
+                if val > 0.0:
+                    total += val
+            return max(0.0, min(100.0, total))
         except Exception:
             pass
         return 0.0
@@ -231,6 +285,11 @@ class PSPMEngine:
         self._last_switch_ts: float = 0.0
         self._anti_lag_boosted: bool = False
         self._anti_lag_ts: float = 0.0
+        self._powercfg_initialized: bool = False
+        self._gpu_pref_initialized: bool = False
+        self._battery_freq_band: Optional[int] = None
+        self._last_gpu_poll_ts: float = 0.0
+        self._cached_gpu_summary: str = "Intel UHD + RTX 3050 (Auto Hybrid)"
         self._lock = threading.Lock()
         self._gpu_monitor = GPULoadMonitor()
         self._capture_initial_backup()
@@ -258,6 +317,14 @@ class PSPMEngine:
     # ------------------------------------------------------------------
     # Display Refresh Rate (Zero-flicker check)
     # ------------------------------------------------------------------
+    @staticmethod
+    def get_current_refresh_hz() -> int:
+        dm = DEVMODEW()
+        dm.dmSize = ctypes.sizeof(DEVMODEW)
+        if user32.EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+            return int(dm.dmDisplayFrequency)
+        return 60
+
     @staticmethod
     def get_display_info() -> Tuple[int, List[int]]:
         dm = DEVMODEW()
@@ -378,52 +445,111 @@ class PSPMEngine:
             self._log_event(f"Overlay switch error: {exc}", "warning")
         return False
 
+    @staticmethod
+    def _target_dc_freq_for_battery(pct: int) -> int:
+        """Scale DC max CPU clock with remaining battery % so cell voltage never sags into 0.46 GHz PROCHOT."""
+        if pct > 55:
+            return 2400
+        if pct > 25:
+            return 1900
+        return 1400
+
+    def _apply_dc_freq_cap(self, freq_mhz: int) -> None:
+        if self._battery_freq_band == freq_mhz:
+            return
+        for g in (PROCFREQMAX, PROCFREQMAX_1, PROCFREQMAX_2):
+            _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, g, str(freq_mhz)])
+        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+        self._battery_freq_band = freq_mhz
+        self._log_event(f"Battery voltage guard: CPU DC ceiling -> {freq_mhz} MHz (prevents 0.46 GHz PROCHOT)")
+
     def _configure_powercfg_profile(self, mode: str) -> None:
-        """Apply safe, manufacturer-permitted CPU & Battery Saver settings on Balanced plan."""
+        """Apply hardware-level zero-lag AC/DC settings once per session (P-cores, EPP, NVMe, Wi-Fi, PROCHOT guard)."""
+        if self._powercfg_initialized:
+            return
+        _, pct, _ = self.get_power_status()
+        dc_freq = self._target_dc_freq_for_battery(pct)
+        threshold = "100" if self.settings.enable_battery_saver_on_dc else "20"
+        dc_settings = [
+            # CPU: scale max DC clock by battery % so total draw stays under 56Wh battery current limit
+            # and never triggers Dell EC BD PROCHOT (0.40-0.46 GHz clamp)
+            (SUB_PROCESSOR, PROCTHROTTLEMIN, str(self.settings.battery_cpu_min_pct)),
+            (SUB_PROCESSOR, PROCTHROTTLEMAX, str(self.settings.battery_cpu_max_pct)),
+            (SUB_PROCESSOR, CPMINCORES, "10"),
+            (SUB_PROCESSOR, CPMINCORES_P, "17"),
+            (SUB_PROCESSOR, PERFINCTHRESH, "25"),
+            (SUB_PROCESSOR, PERFINCTHRESH_P, "25"),
+            (SUB_PROCESSOR, PERFEPP, "25"),
+            (SUB_PROCESSOR, PERFEPP_P, "25"),
+            (SUB_PROCESSOR, PERFEPP_2, "25"),
+            (SUB_PROCESSOR, PROCFREQMAX, str(dc_freq)),
+            (SUB_PROCESSOR, PROCFREQMAX_1, str(dc_freq)),
+            (SUB_PROCESSOR, PROCFREQMAX_2, str(dc_freq)),
+            (SUB_PROCESSOR, PERFBOOSTMODE, "0"),
+            (SUB_PROCESSOR, ALLOW_THROTTLE, "0"),
+            # PCIe & NVMe: eliminate 100ms NVMe deep-sleep / 50ms wake latency stutters
+            (SUB_PCIEXPRESS, ASPM, "0"),
+            (SUB_DISK, NVME_IDLE_TIMEOUT, "2000"),
+            (SUB_DISK, NVME_LATENCY_TOL, "0"),
+            (SUB_DISK, NVME_APST_OP, "500"),
+            (SUB_DISK, DISK_BURST_IGNORE, "0"),
+            # Wi-Fi & JS Timer: Maximum Performance so browsers don't stall
+            (SUB_WIFI, WIFI_POWER_SAVE, "0"),
+            (SUB_IE, JS_TIMER_FREQ, "1"),
+            # Hybrid GPU Policy: Low Power (1) on DC so apps don't wake 18W RTX 3050 unnecessarily
+            (SUB_GRAPHICS, GPU_PREF_POLICY, "1"),
+            # Battery Saver threshold
+            (SUB_ENERGYSAVER, ESBATTTHRESHOLD, threshold),
+        ]
+        ac_settings = [
+            (SUB_PROCESSOR, PROCTHROTTLEMIN, str(self.settings.performance_cpu_min_pct)),
+            (SUB_PROCESSOR, PROCTHROTTLEMAX, str(self.settings.performance_cpu_max_pct)),
+            (SUB_PROCESSOR, CPMINCORES, "100"),
+            (SUB_PROCESSOR, CPMINCORES_P, "100"),
+            (SUB_PROCESSOR, PERFINCTHRESH, "15"),
+            (SUB_PROCESSOR, PERFINCTHRESH_P, "15"),
+            (SUB_PROCESSOR, PERFEPP, "0"),
+            (SUB_PROCESSOR, PERFEPP_P, "0"),
+            (SUB_PROCESSOR, PERFEPP_2, "0"),
+            (SUB_PROCESSOR, PROCFREQMAX, "0"),
+            (SUB_PROCESSOR, PROCFREQMAX_1, "0"),
+            (SUB_PROCESSOR, PROCFREQMAX_2, "0"),
+            (SUB_PROCESSOR, PERFBOOSTMODE, "2"),
+            (SUB_PROCESSOR, ALLOW_THROTTLE, "0"),
+            (SUB_PCIEXPRESS, ASPM, "0"),
+            (SUB_DISK, NVME_LATENCY_TOL, "0"),
+            (SUB_WIFI, WIFI_POWER_SAVE, "0"),
+            (SUB_IE, JS_TIMER_FREQ, "1"),
+            (SUB_GRAPHICS, GPU_PREF_POLICY, "0"),
+        ]
         _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
-        if mode == "battery":
-            _run_hidden([
-                "powercfg", "/setdcvalueindex", SCHEME_BALANCED,
-                SUB_PROCESSOR, PROCTHROTTLEMIN, str(self.settings.battery_cpu_min_pct),
-            ])
-            _run_hidden([
-                "powercfg", "/setdcvalueindex", SCHEME_BALANCED,
-                SUB_PROCESSOR, PROCTHROTTLEMAX, str(self.settings.battery_cpu_max_pct),
-            ])
-            threshold = "100" if self.settings.enable_battery_saver_on_dc else "20"
-            _run_hidden([
-                "powercfg", "/setdcvalueindex", SCHEME_BALANCED,
-                SUB_ENERGYSAVER, ESBATTTHRESHOLD, threshold,
-            ])
-            # Keep PCIe ASPM Off (0) so NVMe SSD and GPU never stutter on wake in Battery Mode
-            _run_hidden([
-                "powercfg", "/setdcvalueindex", SCHEME_BALANCED,
-                SUB_PCIEXPRESS, ASPM, "0",
-            ])
-        else:
-            _run_hidden([
-                "powercfg", "/setacvalueindex", SCHEME_BALANCED,
-                SUB_PROCESSOR, PROCTHROTTLEMIN, str(self.settings.performance_cpu_min_pct),
-            ])
-            _run_hidden([
-                "powercfg", "/setacvalueindex", SCHEME_BALANCED,
-                SUB_PROCESSOR, PROCTHROTTLEMAX, str(self.settings.performance_cpu_max_pct),
-            ])
-            _run_hidden([
-                "powercfg", "/setdcvalueindex", SCHEME_BALANCED,
-                SUB_ENERGYSAVER, ESBATTTHRESHOLD, "20",
-            ])
-            _run_hidden([
-                "powercfg", "/setacvalueindex", SCHEME_BALANCED,
-                SUB_PCIEXPRESS, ASPM, "0",
-            ])
+        for sub, guid, val in dc_settings:
+            _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, sub, guid, val])
+        for sub, guid, val in ac_settings:
+            _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
         _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+        self._powercfg_initialized = True
+        self._battery_freq_band = dc_freq
+        self._log_event(f"Applied hardware-level zero-lag tuning (DC cap: {dc_freq} MHz)")
 
     # ------------------------------------------------------------------
     # GPU Status & Safe Hybrid Graphics Preference
     # ------------------------------------------------------------------
-    @staticmethod
-    def get_gpu_summary() -> str:
+    def get_gpu_summary(self) -> str:
+        """Query RTX 3050 sparingly so polling doesn't wake the dGPU from D3Cold sleep on battery."""
+        now = time.monotonic()
+        ac, _, _ = self.get_power_status()
+        ttl = 5.0 if ac else 25.0
+        if (now - self._last_gpu_poll_ts) < ttl:
+            return self._cached_gpu_summary
+
+        self._last_gpu_poll_ts = now
+        if not ac:
+            # Avoid waking dGPU on battery via nvidia-smi unless needed; show live Intel 3D load
+            igpu_3d = self._gpu_monitor.get_peak_3d_load()
+            self._cached_gpu_summary = f"Intel UHD ({igpu_3d:.0f}% 3D) | RTX 3050 (Power-Saving D3)"
+            return self._cached_gpu_summary
+
         rc, out = _run_hidden(
             [
                 "nvidia-smi",
@@ -435,27 +561,38 @@ class PSPMEngine:
         if rc == 0 and out:
             parts = [p.strip() for p in out.splitlines()[0].split(",")]
             if len(parts) >= 4:
-                return f"{parts[0]} | {parts[1]}% | {parts[2]}°C | {parts[3]}W"
-        return "Intel Iris Xe + RTX 3050 (Idle / D3Cold)"
+                self._cached_gpu_summary = f"{parts[0]} | {parts[1]}% | {parts[2]}°C | {parts[3]}W"
+                return self._cached_gpu_summary
+        self._cached_gpu_summary = "Intel UHD + RTX 3050 (Auto Hybrid)"
+        return self._cached_gpu_summary
 
     def _apply_gpu_preference(self, mode: str) -> None:
-        """Assign NVIDIA RTX 3050 (GpuPreference=2) to CapCut; remove forced GPU overrides from browsers to prevent Optimus lag."""
-        import os
+        """Assign NVIDIA RTX 3050 (GpuPreference=2) to CapCut, and optionally Chrome/Brave to stop 100% Intel UHD 3D lag."""
+        if self._gpu_pref_initialized:
+            return
         try:
+            browser_exes = (
+                r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            )
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, DIRECTX_GPU_PREF_KEY) as key:
-                # Remove forced browser GPU preferences so Windows Optimus doesn't stall Chrome/Brave waking RTX 3050 on battery
-                for browser_exe in (
-                    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                ):
-                    try:
-                        winreg.DeleteValue(key, browser_exe)
-                    except FileNotFoundError:
-                        pass
+                for browser_exe in browser_exes:
+                    if self.settings.browsers_on_nvidia_gpu and os.path.exists(browser_exe):
+                        winreg.SetValueEx(key, browser_exe, 0, winreg.REG_SZ, "GpuPreference=2;")
+                    else:
+                        try:
+                            winreg.DeleteValue(key, browser_exe)
+                        except FileNotFoundError:
+                            pass
+
+                try:
+                    winreg.DeleteValue(key, r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+                except FileNotFoundError:
+                    pass
 
                 for exe_path in self._discover_nvidia_gpu_apps():
                     winreg.SetValueEx(key, exe_path, 0, winreg.REG_SZ, "GpuPreference=2;")
+            self._gpu_pref_initialized = True
         except Exception as exc:
             self._log_event(f"GPU preference update skipped: {exc}", "warning")
 
@@ -585,12 +722,12 @@ class PSPMEngine:
                         if target == "battery"
                         else self.settings.performance_refresh_hz
                     )
-                    cur_hz, _ = self.get_display_info()
-                    if cur_hz != desired_hz:
+                    if self.get_current_refresh_hz() != desired_hz:
                         self.set_refresh_rate(desired_hz)
                     if target == "battery":
                         self._check_anti_lag_boost()
-                        self.apply_background_policy("battery")
+                        if self.settings.manage_background_ecoqos:
+                            self.apply_background_policy("battery")
                     return target
                 if (now - self._last_switch_ts) < self.settings.debounce_seconds:
                     return self.active_profile or target
@@ -602,16 +739,14 @@ class PSPMEngine:
             self._lock.release()
 
     def _check_anti_lag_boost(self) -> None:
-        """Keep Battery Mode lag-free: use Best Performance above 15% battery so P-cores and Intel iGPU never stall."""
+        """Adjust DC CPU cap with battery % and keep Balanced overlay (never Best Power Efficiency, which causes 0.49 GHz locks)."""
         _, pct, _ = self.get_power_status()
-        if pct <= 15:
-            if self.get_overlay_guid() != OVERLAY_POWER_EFFICIENCY:
-                self.set_overlay_guid(OVERLAY_POWER_EFFICIENCY)
-                self._log_event(f"Critical battery ({pct}%) -> Best Power Efficiency")
-        else:
-            if self.get_overlay_guid() != OVERLAY_BEST_PERFORMANCE:
-                self.set_overlay_guid(OVERLAY_BEST_PERFORMANCE)
-                self._log_event("Zero-Lag Battery Mode -> Best Performance overlay")
+        target_freq = self._target_dc_freq_for_battery(pct)
+        if target_freq != self._battery_freq_band:
+            self._apply_dc_freq_cap(target_freq)
+        if self.get_overlay_guid() != OVERLAY_BALANCED:
+            self.set_overlay_guid(OVERLAY_BALANCED)
+            self._log_event("Battery Mode -> Balanced (prevents 0.49 GHz throttle)")
 
     def _apply_profile(self, profile: str) -> None:
         self._log_event(f"Activating {profile.upper()} Mode...")
@@ -619,16 +754,15 @@ class PSPMEngine:
         if profile == "battery":
             self.restore_background_processes()
             self.set_refresh_rate(self.settings.battery_refresh_hz)
-            _, pct, _ = self.get_power_status()
-            self.set_overlay_guid(OVERLAY_POWER_EFFICIENCY if pct <= 15 else OVERLAY_BEST_PERFORMANCE)
             self._configure_powercfg_profile("battery")
+            self.set_overlay_guid(OVERLAY_BALANCED)
             self._apply_gpu_preference("battery")
             self.apply_background_policy("battery")
         else:
             self.restore_background_processes()
             self.set_refresh_rate(self.settings.performance_refresh_hz)
-            self.set_overlay_guid(OVERLAY_BEST_PERFORMANCE)
             self._configure_powercfg_profile("performance")
+            self.set_overlay_guid(OVERLAY_BEST_PERFORMANCE)
             self._apply_gpu_preference("performance")
         self.active_profile = profile
         self._log_event(f"{profile.upper()} Mode active.")
@@ -642,12 +776,57 @@ class PSPMEngine:
         self.set_refresh_rate(hz)
         self.set_overlay_guid(overlay)
         _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
-        _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, PROCTHROTTLEMIN, "5"])
-        _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, PROCTHROTTLEMAX, "100"])
-        _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, PROCTHROTTLEMIN, "5"])
-        _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, PROCTHROTTLEMAX, "100"])
-        _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, SUB_ENERGYSAVER, ESBATTTHRESHOLD, "20"])
+        defaults_dc = [
+            (SUB_PROCESSOR, PROCTHROTTLEMIN, "5"),
+            (SUB_PROCESSOR, PROCTHROTTLEMAX, "100"),
+            (SUB_PROCESSOR, CPMINCORES, "4"),
+            (SUB_PROCESSOR, CPMINCORES_P, "0"),
+            (SUB_PROCESSOR, PERFINCTHRESH, "90"),
+            (SUB_PROCESSOR, PERFINCTHRESH_P, "90"),
+            (SUB_PROCESSOR, PERFEPP, "50"),
+            (SUB_PROCESSOR, PERFEPP_P, "50"),
+            (SUB_PROCESSOR, PERFEPP_2, "50"),
+            (SUB_PROCESSOR, PROCFREQMAX, "0"),
+            (SUB_PROCESSOR, PROCFREQMAX_1, "0"),
+            (SUB_PROCESSOR, PROCFREQMAX_2, "0"),
+            (SUB_PROCESSOR, PERFBOOSTMODE, "2"),
+            (SUB_PROCESSOR, ALLOW_THROTTLE, "2"),
+            (SUB_PCIEXPRESS, ASPM, "2"),
+            (SUB_DISK, NVME_IDLE_TIMEOUT, "100"),
+            (SUB_DISK, NVME_LATENCY_TOL, "50"),
+            (SUB_DISK, NVME_APST_OP, "60"),
+            (SUB_DISK, DISK_BURST_IGNORE, "30"),
+            (SUB_WIFI, WIFI_POWER_SAVE, "2"),
+            (SUB_IE, JS_TIMER_FREQ, "0"),
+            (SUB_GRAPHICS, GPU_PREF_POLICY, "0"),
+            (SUB_ENERGYSAVER, ESBATTTHRESHOLD, "20"),
+        ]
+        defaults_ac = [
+            (SUB_PROCESSOR, PROCTHROTTLEMIN, "5"),
+            (SUB_PROCESSOR, PROCTHROTTLEMAX, "100"),
+            (SUB_PROCESSOR, CPMINCORES, "4"),
+            (SUB_PROCESSOR, CPMINCORES_P, "0"),
+            (SUB_PROCESSOR, PERFINCTHRESH, "60"),
+            (SUB_PROCESSOR, PERFINCTHRESH_P, "60"),
+            (SUB_PROCESSOR, PERFEPP, "45"),
+            (SUB_PROCESSOR, PERFEPP_P, "45"),
+            (SUB_PROCESSOR, PERFEPP_2, "33"),
+            (SUB_PROCESSOR, PROCFREQMAX, "0"),
+            (SUB_PROCESSOR, PROCFREQMAX_1, "0"),
+            (SUB_PROCESSOR, PROCFREQMAX_2, "0"),
+            (SUB_PROCESSOR, PERFBOOSTMODE, "2"),
+            (SUB_PROCESSOR, ALLOW_THROTTLE, "2"),
+            (SUB_PCIEXPRESS, ASPM, "2"),
+            (SUB_DISK, NVME_LATENCY_TOL, "15"),
+            (SUB_WIFI, WIFI_POWER_SAVE, "0"),
+            (SUB_IE, JS_TIMER_FREQ, "1"),
+        ]
+        for sub, guid, val in defaults_dc:
+            _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, sub, guid, val])
+        for sub, guid, val in defaults_ac:
+            _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
         _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+        self._powercfg_initialized = False
         self._apply_gpu_preference("performance")
         self._log_event("Windows defaults restored.")
 

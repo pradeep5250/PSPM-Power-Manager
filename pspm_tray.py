@@ -17,6 +17,7 @@ from pspm_engine import PSPMEngine
 from pspm_gui import PSPMDashboard
 
 WM_TRAYICON = win32con.WM_USER + 20
+WM_UPDATE_TRAY = win32con.WM_USER + 21
 WM_POWERBROADCAST = 0x0218
 PBT_APMPOWERSTATUSCHANGE = 0x000A
 PBT_APMRESUMESUSPEND = 0x0007
@@ -68,6 +69,8 @@ class PSPMTrayApp:
         self._hicon_battery: Optional[int] = None
         self._hicon_perf: Optional[int] = None
         self._tray_added: bool = False
+        self._tray_warned: bool = False
+        self._last_tooltip: str = ""
         self._msg_taskbar_created: int = win32gui.RegisterWindowMessage("TaskbarCreated")
 
     def _load_hicon(self, path: Path) -> int:
@@ -83,7 +86,7 @@ class PSPMTrayApp:
 
     def _get_tooltip(self) -> str:
         ac, pct, _ = self.engine.get_power_status()
-        hz, _ = self.engine.get_display_info()
+        hz = self.engine.get_current_refresh_hz()
         prof = (self.engine.active_profile or "auto").title()
         src = "AC" if ac else "Battery"
         tip = f"{APP_NAME}: {prof} ({src} {pct}% | {hz}Hz)"
@@ -92,19 +95,24 @@ class PSPMTrayApp:
     def _add_tray_icon(self) -> None:
         if not self.hwnd or self._tray_added:
             return
+        tip = self._get_tooltip()
         nid = (
             self.hwnd,
             0,
             win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP,
             WM_TRAYICON,
             self._get_current_hicon(),
-            self._get_tooltip(),
+            tip,
         )
         try:
             win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
             self._tray_added = True
+            self._tray_warned = False
+            self._last_tooltip = tip
         except Exception as exc:
-            self.engine._log_event(f"Tray icon unavailable in current session: {exc}", "warning")
+            if not self._tray_warned:
+                self._tray_warned = True
+                self.engine._log_event(f"Tray icon unavailable in current session: {exc}", "warning")
 
     def _update_tray_icon(self) -> None:
         if not self.hwnd:
@@ -112,16 +120,20 @@ class PSPMTrayApp:
         if not self._tray_added:
             self._add_tray_icon()
             return
+        tip = self._get_tooltip()
+        if tip == self._last_tooltip:
+            return
         nid = (
             self.hwnd,
             0,
             win32gui.NIF_ICON | win32gui.NIF_TIP,
             WM_TRAYICON,
             self._get_current_hicon(),
-            self._get_tooltip(),
+            tip,
         )
         try:
             win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, nid)
+            self._last_tooltip = tip
         except Exception:
             self._tray_added = False
 
@@ -173,11 +185,19 @@ class PSPMTrayApp:
     def _evaluate_async(self, force: bool = False) -> None:
         def _worker() -> None:
             self.engine.evaluate_and_apply(force=force)
-            self._update_tray_icon()
+            if self.hwnd:
+                try:
+                    win32gui.PostMessage(self.hwnd, WM_UPDATE_TRAY, 0, 0)
+                except Exception:
+                    pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _wnd_proc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if msg == WM_UPDATE_TRAY:
+            self._update_tray_icon()
+            return 0
+
         if msg == self._msg_taskbar_created:
             self._tray_added = False
             self._add_tray_icon()

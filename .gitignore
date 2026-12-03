@@ -7,3 +7,4 @@ pspm.log
 pspm_backup.json
 pspm_settings.json
 .pspm_*.ico
+.pspm.pid
