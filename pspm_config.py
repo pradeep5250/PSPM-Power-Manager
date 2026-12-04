@@ -105,6 +105,18 @@ DEFAULT_THROTTLE_CANDIDATES: List[str] = [
 ]
 
 
+# Heavy creative / gaming apps that automatically trigger 120Hz + boost when running
+DEFAULT_APP_BOOST_LIST: List[str] = [
+    "capcut.exe",
+    "ghostoftsushima.exe",
+    "gta5.exe",
+    "sp22-cod.exe",
+    "speed.exe",
+    "blender.exe",
+    "obs64.exe",
+]
+
+
 @dataclass
 class PSPMSettings:
     mode_policy: str = "auto"  # "auto" | "battery" | "performance"
@@ -118,10 +130,15 @@ class PSPMSettings:
     manage_background_ecoqos: bool = False
     manage_gpu_preferences: bool = True
     browsers_on_nvidia_gpu: bool = False
+    auto_boost_apps: bool = True
+    show_notifications: bool = True
     debounce_seconds: float = 1.5
     poll_interval_seconds: float = 5.0
     throttle_candidates: List[str] = field(
         default_factory=lambda: list(DEFAULT_THROTTLE_CANDIDATES)
+    )
+    app_boost_list: List[str] = field(
+        default_factory=lambda: list(DEFAULT_APP_BOOST_LIST)
     )
 
     @classmethod

@@ -39,7 +39,7 @@ PSPM 2.0 continuously monitors AC charger status via Windows `WM_POWERBROADCAST`
 - **Zero-Flicker Display Switching**: Uses `win32api.ChangeDisplaySettingsEx` with full `DEVMODE` fields and driver-transition retries, skipping calls when already at the target refresh rate.
 - **Anti-Lag Everyday Responsiveness**: Keeps Windows animations, File Explorer, browser tab switching, and active foreground apps completely unthrottled.
 - **Safe Background EcoQoS**: Throttles only non-essential background apps (e.g., OneDrive, Discord, game launchers) via `SetProcessInformation` (`ProcessPowerThrottling`) while strictly protecting system, audio, security, and display services.
-- **System Tray & Dashboard UI**: Native Win32 tray icon + Tkinter live telemetry dashboard with manual mode overrides (`Auto`, `Force Battery`, `Force Performance`), **Restore Windows Defaults**, and **Auto-Start on Login**.
+- **System Tray & Dashboard UI**: Native Win32 tray icon with profile-switch Windows balloon alerts + Tkinter live telemetry dashboard featuring manual mode overrides (`Auto`, `Force Battery`, `Force Performance`), **Battery Health & Discharge Telemetry**, **RAM Usage & High-Usage Alerts**, **Smart App/Game Auto-Boost (120Hz)**, **Battery 60Hz/120Hz toggle**, **Tray Alerts toggle**, **Export Diagnostics**, **Restore Windows Defaults**, and **Auto-Start on Login**.
 
 ---
 
@@ -71,8 +71,10 @@ PSPM 2.0 continuously monitors AC charger status via Windows `WM_POWERBROADCAST`
    python pspm_main.py --install-startup
    ```
 
-### Option 2: CLI Mode Control & Restore
+### Option 2: CLI Telemetry, Mode Control & Restore
 ```powershell
+python pspm_main.py --status
+python pspm_main.py --diag
 python pspm_main.py --once
 python pspm_main.py --mode battery --once
 python pspm_main.py --mode performance --once

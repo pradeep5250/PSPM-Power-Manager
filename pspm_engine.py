@@ -90,6 +90,10 @@ GPU_PREF_POLICY = "dd848b2a-8a5d-4451-9ae2-39cd41658f6c"
 SUB_IE = "02f815b5-a5cf-4c84-bf20-649d1f75d3d8"
 JS_TIMER_FREQ = "4c793e7d-a264-42e1-87d3-7a0d2f523ccd"
 
+SUB_MULTIMEDIA = "9596fb26-9850-41fd-ac3e-f7c3c00afd4b"
+VIDEO_QUALITY_BIAS = "10778347-1370-4ee0-8bbd-33bdacaade49"
+WHEN_PLAYING_VIDEO = "34c7b99f-9a6d-4b3c-8dc7-b6693b78cef4"
+
 SUB_DISK = "0012ee47-9041-4b5d-9b77-535fba8b1442"
 NVME_IDLE_TIMEOUT = "d639518a-e56d-4345-8af2-b9f32fb26109"
 NVME_LATENCY_TOL = "fc95af4d-40e7-4b6d-835a-56d131dbc80e"
@@ -188,8 +192,15 @@ class SystemSnapshot:
     overlay_name: str
     cpu_percent: float
     cpu_freq_mhz: float
+    ram_percent: float
+    ram_used_gb: float
+    ram_total_gb: float
     gpu_summary: str
     throttled_count: int
+    battery_health_str: str
+    battery_time_str: str
+    boost_app_name: Optional[str]
+    dc_freq_cap_mhz: int
 
 
 def _run_hidden(cmd: List[str], timeout: float = 5.0) -> Tuple[int, str]:
@@ -226,28 +237,63 @@ class PDH_FMT_COUNTERVALUE_ITEM_W(ctypes.Structure):
 
 
 class GPULoadMonitor:
-    """Lightweight Windows PDH monitor for peak GPU 3D engine utilization."""
+    """Lightweight Windows PDH monitor for peak GPU 3D load and real Task-Manager CPU frequency."""
 
     def __init__(self) -> None:
         self._pdh = ctypes.windll.pdh
         self._query = wintypes.HANDLE()
         self._counter = wintypes.HANDLE()
+        self._cpu_perf = wintypes.HANDLE()
+        self._cpu_freq = wintypes.HANDLE()
         self._ready = False
+        self._cpu_ready = False
         try:
             if self._pdh.PdhOpenQueryW(None, 0, ctypes.byref(self._query)) == 0:
                 path = r"\GPU Engine(*engtype_3D)\Utilization Percentage"
                 if self._pdh.PdhAddEnglishCounterW(self._query, path, 0, ctypes.byref(self._counter)) == 0:
-                    self._pdh.PdhCollectQueryData(self._query)
                     self._ready = True
+                if (
+                    self._pdh.PdhAddEnglishCounterW(
+                        self._query, r"\Processor Information(_Total)\% Processor Performance", 0, ctypes.byref(self._cpu_perf)
+                    ) == 0
+                    and self._pdh.PdhAddEnglishCounterW(
+                        self._query, r"\Processor Information(_Total)\Processor Frequency", 0, ctypes.byref(self._cpu_freq)
+                    ) == 0
+                ):
+                    self._cpu_ready = True
+                if self._ready or self._cpu_ready:
+                    self._pdh.PdhCollectQueryData(self._query)
         except Exception:
             self._ready = False
+            self._cpu_ready = False
+
+    def collect(self) -> None:
+        if self._ready or self._cpu_ready:
+            try:
+                self._pdh.PdhCollectQueryData(self._query)
+            except Exception:
+                pass
+
+    def get_real_cpu_mhz(self) -> float:
+        if not self._cpu_ready:
+            return 0.0
+        try:
+            v_perf = PDH_FMT_COUNTERVALUE_DOUBLE()
+            v_freq = PDH_FMT_COUNTERVALUE_DOUBLE()
+            if (
+                self._pdh.PdhGetFormattedCounterValue(self._cpu_perf, 0x00000200, None, ctypes.byref(v_perf)) == 0
+                and self._pdh.PdhGetFormattedCounterValue(self._cpu_freq, 0x00000200, None, ctypes.byref(v_freq)) == 0
+            ):
+                return round(float(v_freq.doubleValue) * float(v_perf.doubleValue) / 100.0, 0)
+        except Exception:
+            pass
+        return 0.0
 
     def get_peak_3d_load(self) -> float:
         if not self._ready:
             return 0.0
         try:
-            if self._pdh.PdhCollectQueryData(self._query) != 0:
-                return 0.0
+            self.collect()
             buf_size = wintypes.DWORD(0)
             item_count = wintypes.DWORD(0)
             # 0x00000200 = PDH_FMT_DOUBLE; first call gets required buffer size
@@ -288,8 +334,16 @@ class PSPMEngine:
         self._powercfg_initialized: bool = False
         self._gpu_pref_initialized: bool = False
         self._battery_freq_band: Optional[int] = None
+        self._dc_prochot_until: float = 0.0
+        self._dc_prochot_logged: bool = False
+        self._ac_prochot_cooled: bool = False
+        self._ac_prochot_ts: float = 0.0
         self._last_gpu_poll_ts: float = 0.0
         self._cached_gpu_summary: str = "Intel UHD + RTX 3050 (Auto Hybrid)"
+        self._last_bat_poll_ts: float = 0.0
+        self._cached_bat_health: str = "Checking battery..."
+        self._last_boost_scan_ts: float = 0.0
+        self._active_boost_app: Optional[str] = None
         self._lock = threading.Lock()
         self._gpu_monitor = GPULoadMonitor()
         self._capture_initial_backup()
@@ -313,6 +367,78 @@ class PSPMEngine:
         pct = min(int(status.BatteryLifePercent), 100) if status.BatteryLifePercent <= 100 else 100
         saver = bool(status.SystemStatusFlag & 1)
         return ac, pct, saver
+
+    @staticmethod
+    def get_battery_time_str() -> str:
+        status = SYSTEM_POWER_STATUS()
+        if not kernel32.GetSystemPowerStatus(ctypes.byref(status)) or status.ACLineStatus == 1:
+            return "Charging / AC"
+        secs = int(status.BatteryLifeTime)
+        if secs <= 0 or secs == 0xFFFFFFFF:
+            return "Estimating..."
+        hrs, rem = divmod(secs // 60, 60)
+        return f"{hrs}h {rem:02d}m left" if hrs else f"{rem}m left"
+
+    def get_battery_health_str(self) -> str:
+        """Read WMI battery capacity, wear, voltage, and discharge wattage (cached 20s)."""
+        now = time.monotonic()
+        if (now - self._last_bat_poll_ts) < 20.0:
+            return self._cached_bat_health
+        self._last_bat_poll_ts = now
+        try:
+            import wmi
+
+            w = wmi.WMI(namespace="root\\wmi")
+            design = next(iter(w.BatteryStaticData()), None)
+            full = next(iter(w.BatteryFullChargedCapacity()), None)
+            stat = next(iter(w.BatteryStatus()), None)
+            parts: List[str] = []
+            if design and full and design.DesignedCapacity:
+                wear_pct = round(100.0 * full.FullChargedCapacity / design.DesignedCapacity, 0)
+                parts.append(
+                    f"{wear_pct:.0f}% Health ({full.FullChargedCapacity/1000:.1f}/{design.DesignedCapacity/1000:.1f} Wh)"
+                )
+            if stat:
+                rate_w = (stat.DischargeRate or 0) / 1000.0
+                volt_v = (stat.Voltage or 0) / 1000.0
+                if rate_w > 0:
+                    parts.append(f"{rate_w:.1f}W | {volt_v:.2f}V")
+                else:
+                    parts.append(f"{volt_v:.2f}V")
+            if parts:
+                self._cached_bat_health = " • ".join(parts)
+                return self._cached_bat_health
+        except Exception:
+            pass
+        self._cached_bat_health = "Battery telemetry ready"
+        return self._cached_bat_health
+
+    def get_active_boost_app(self) -> Optional[str]:
+        """Check if any creative/gaming app from app_boost_list is running (cached 10s)."""
+        if not self.settings.auto_boost_apps or not self.settings.app_boost_list:
+            self._active_boost_app = None
+            return None
+        now = time.monotonic()
+        if (now - self._last_boost_scan_ts) < 10.0:
+            return self._active_boost_app
+        self._last_boost_scan_ts = now
+        targets = {n.lower() for n in self.settings.app_boost_list}
+        found: Optional[str] = None
+        for proc in psutil.process_iter(["name"]):
+            try:
+                nm = (proc.info["name"] or "").lower()
+                if nm in targets:
+                    found = proc.info["name"]
+                    break
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        if found != self._active_boost_app:
+            if found:
+                self._log_event(f"App Boost detected: {found} -> 120Hz smooth mode")
+            elif self._active_boost_app:
+                self._log_event(f"App Boost ended ({self._active_boost_app} closed)")
+        self._active_boost_app = found
+        return found
 
     # ------------------------------------------------------------------
     # Display Refresh Rate (Zero-flicker check)
@@ -447,11 +573,11 @@ class PSPMEngine:
 
     @staticmethod
     def _target_dc_freq_for_battery(pct: int) -> int:
-        """Scale DC max CPU clock with remaining battery % so cell voltage never sags into 0.46 GHz PROCHOT."""
+        """Scale DC max CPU clock with remaining battery % to stay cool and prevent 0.40-0.47 GHz PROCHOT."""
         if pct > 55:
-            return 2400
+            return 2000
         if pct > 25:
-            return 1900
+            return 1700
         return 1400
 
     def _apply_dc_freq_cap(self, freq_mhz: int) -> None:
@@ -471,33 +597,35 @@ class PSPMEngine:
         dc_freq = self._target_dc_freq_for_battery(pct)
         threshold = "100" if self.settings.enable_battery_saver_on_dc else "20"
         dc_settings = [
-            # CPU: scale max DC clock by battery % so total draw stays under 56Wh battery current limit
-            # and never triggers Dell EC BD PROCHOT (0.40-0.46 GHz clamp)
+            # CPU: allow idle cores to sleep coolly on passive battery fans while ramping fast on activity
             (SUB_PROCESSOR, PROCTHROTTLEMIN, str(self.settings.battery_cpu_min_pct)),
             (SUB_PROCESSOR, PROCTHROTTLEMAX, str(self.settings.battery_cpu_max_pct)),
-            (SUB_PROCESSOR, CPMINCORES, "10"),
-            (SUB_PROCESSOR, CPMINCORES_P, "17"),
-            (SUB_PROCESSOR, PERFINCTHRESH, "25"),
-            (SUB_PROCESSOR, PERFINCTHRESH_P, "25"),
-            (SUB_PROCESSOR, PERFEPP, "25"),
-            (SUB_PROCESSOR, PERFEPP_P, "25"),
-            (SUB_PROCESSOR, PERFEPP_2, "25"),
+            (SUB_PROCESSOR, CPMINCORES, "4"),
+            (SUB_PROCESSOR, CPMINCORES_P, "0"),
+            (SUB_PROCESSOR, PERFINCTHRESH, "20"),
+            (SUB_PROCESSOR, PERFINCTHRESH_P, "20"),
+            (SUB_PROCESSOR, PERFEPP, "20"),
+            (SUB_PROCESSOR, PERFEPP_P, "20"),
+            (SUB_PROCESSOR, PERFEPP_2, "20"),
             (SUB_PROCESSOR, PROCFREQMAX, str(dc_freq)),
             (SUB_PROCESSOR, PROCFREQMAX_1, str(dc_freq)),
             (SUB_PROCESSOR, PROCFREQMAX_2, str(dc_freq)),
             (SUB_PROCESSOR, PERFBOOSTMODE, "0"),
-            (SUB_PROCESSOR, ALLOW_THROTTLE, "0"),
-            # PCIe & NVMe: eliminate 100ms NVMe deep-sleep / 50ms wake latency stutters
-            (SUB_PCIEXPRESS, ASPM, "0"),
-            (SUB_DISK, NVME_IDLE_TIMEOUT, "2000"),
-            (SUB_DISK, NVME_LATENCY_TOL, "0"),
-            (SUB_DISK, NVME_APST_OP, "500"),
+            (SUB_PROCESSOR, ALLOW_THROTTLE, "2"),
+            # PCIe & NVMe: allow cool idle states with low 10ms wake latency (prevents heat buildup & stutters)
+            (SUB_PCIEXPRESS, ASPM, "1"),
+            (SUB_DISK, NVME_IDLE_TIMEOUT, "400"),
+            (SUB_DISK, NVME_LATENCY_TOL, "10"),
+            (SUB_DISK, NVME_APST_OP, "200"),
             (SUB_DISK, DISK_BURST_IGNORE, "0"),
-            # Wi-Fi & JS Timer: Maximum Performance so browsers don't stall
-            (SUB_WIFI, WIFI_POWER_SAVE, "0"),
+            # Wi-Fi & JS Timer: low power saving (1) keeps Wi-Fi cool without stalls
+            (SUB_WIFI, WIFI_POWER_SAVE, "1"),
             (SUB_IE, JS_TIMER_FREQ, "1"),
             # Hybrid GPU Policy: Low Power (1) on DC so apps don't wake 18W RTX 3050 unnecessarily
             (SUB_GRAPHICS, GPU_PREF_POLICY, "1"),
+            # Multimedia video playback: performance bias (1) & quality (0) so YouTube doesn't throttle
+            (SUB_MULTIMEDIA, VIDEO_QUALITY_BIAS, "1"),
+            (SUB_MULTIMEDIA, WHEN_PLAYING_VIDEO, "0"),
             # Battery Saver threshold
             (SUB_ENERGYSAVER, ESBATTTHRESHOLD, threshold),
         ]
@@ -717,10 +845,11 @@ class PSPMEngine:
 
             if not force:
                 if target == self.active_profile:
+                    boost_app = self.get_active_boost_app() if target == "battery" else None
                     desired_hz = (
-                        self.settings.battery_refresh_hz
-                        if target == "battery"
-                        else self.settings.performance_refresh_hz
+                        self.settings.performance_refresh_hz
+                        if (target == "performance" or boost_app)
+                        else self.settings.battery_refresh_hz
                     )
                     if self.get_current_refresh_hz() != desired_hz:
                         self.set_refresh_rate(desired_hz)
@@ -728,6 +857,8 @@ class PSPMEngine:
                         self._check_anti_lag_boost()
                         if self.settings.manage_background_ecoqos:
                             self.apply_background_policy("battery")
+                    else:
+                        self._check_ac_prochot_guard()
                     return target
                 if (now - self._last_switch_ts) < self.settings.debounce_seconds:
                     return self.active_profile or target
@@ -738,22 +869,69 @@ class PSPMEngine:
         finally:
             self._lock.release()
 
+    def _check_ac_prochot_guard(self) -> None:
+        """If Dell EC trips 0.40 GHz thermal/VRM PROCHOT on AC, temporarily cool CPU at 2600 MHz base so it recovers."""
+        self._gpu_monitor.collect()
+        real_mhz = self._gpu_monitor.get_real_cpu_mhz()
+        cpu_pct = psutil.cpu_percent(interval=0.0)
+        now = time.monotonic()
+
+        if not self._ac_prochot_cooled and real_mhz > 0 and real_mhz < 850 and cpu_pct >= 20.0:
+            self._ac_prochot_cooled = True
+            self._ac_prochot_ts = now
+            for g in (PROCFREQMAX, PROCFREQMAX_1, PROCFREQMAX_2):
+                _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, g, "2600"])
+            _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+            self.set_overlay_guid(OVERLAY_BEST_PERFORMANCE)
+            self._log_event(f"[PROCHOT GUARD] Detected {real_mhz:.0f} MHz on AC -> cooling at 2600 MHz base")
+        elif self._ac_prochot_cooled and (now - self._ac_prochot_ts) >= 30.0 and real_mhz >= 1500:
+            self._ac_prochot_cooled = False
+            for g in (PROCFREQMAX, PROCFREQMAX_1, PROCFREQMAX_2):
+                _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, g, "0"])
+            _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+            self.set_overlay_guid(OVERLAY_BEST_PERFORMANCE)
+            self._log_event("[PROCHOT GUARD] Recovered -> restored uncapped AC turbo")
+
     def _check_anti_lag_boost(self) -> None:
-        """Adjust DC CPU cap with battery % and keep Balanced overlay (never Best Power Efficiency, which causes 0.49 GHz locks)."""
+        """Adjust DC CPU cap with battery % and actively recover from 0.40 GHz PROCHOT."""
+        self._gpu_monitor.collect()
         _, pct, _ = self.get_power_status()
+        real_mhz = self._gpu_monitor.get_real_cpu_mhz()
+        cpu_pct = psutil.cpu_percent(interval=0.0)
+        now = time.monotonic()
         target_freq = self._target_dc_freq_for_battery(pct)
+
+        if real_mhz > 0 and real_mhz < 850 and cpu_pct >= 15.0:
+            self._dc_prochot_until = now + 120.0
+            if target_freq > 1400:
+                target_freq = 1400
+            if not self._dc_prochot_logged:
+                self._dc_prochot_logged = True
+                self._log_event(
+                    f"[HARDWARE PROCHOT] CPU clamped at {real_mhz:.0f} MHz by Dell EC/Intel DTT! "
+                    "Software cannot override BD PROCHOT — do 30s RTC Reset or check AWCC/Intel DTT.",
+                    "warning",
+                )
+        else:
+            if real_mhz >= 1100:
+                self._dc_prochot_logged = False
+            if now < self._dc_prochot_until and target_freq > 1400:
+                target_freq = 1400
+
         if target_freq != self._battery_freq_band:
             self._apply_dc_freq_cap(target_freq)
         if self.get_overlay_guid() != OVERLAY_BALANCED:
             self.set_overlay_guid(OVERLAY_BALANCED)
-            self._log_event("Battery Mode -> Balanced (prevents 0.49 GHz throttle)")
+            self._log_event("Battery Mode -> Balanced (prevents 0.40 GHz throttle)")
 
     def _apply_profile(self, profile: str) -> None:
         self._log_event(f"Activating {profile.upper()} Mode...")
         self._anti_lag_boosted = False
         if profile == "battery":
             self.restore_background_processes()
-            self.set_refresh_rate(self.settings.battery_refresh_hz)
+            boost_app = self.get_active_boost_app()
+            target_hz = self.settings.performance_refresh_hz if boost_app else self.settings.battery_refresh_hz
+            self.set_refresh_rate(target_hz)
             self._configure_powercfg_profile("battery")
             self.set_overlay_guid(OVERLAY_BALANCED)
             self._apply_gpu_preference("battery")
@@ -799,6 +977,8 @@ class PSPMEngine:
             (SUB_WIFI, WIFI_POWER_SAVE, "2"),
             (SUB_IE, JS_TIMER_FREQ, "0"),
             (SUB_GRAPHICS, GPU_PREF_POLICY, "0"),
+            (SUB_MULTIMEDIA, VIDEO_QUALITY_BIAS, "0"),
+            (SUB_MULTIMEDIA, WHEN_PLAYING_VIDEO, "1"),
             (SUB_ENERGYSAVER, ESBATTTHRESHOLD, "20"),
         ]
         defaults_ac = [
@@ -830,11 +1010,44 @@ class PSPMEngine:
         self._apply_gpu_preference("performance")
         self._log_event("Windows defaults restored.")
 
+    def export_diagnostics(self, out_path: Optional[str] = None) -> str:
+        """Write a clean hardware, power, GPU, and log diagnostic snapshot to disk."""
+        from pspm_config import BASE_DIR
+
+        snap = self.get_snapshot()
+        target = out_path or str(BASE_DIR / "pspm_diagnostics.txt")
+        lines = [
+            "=== PSPM 2.0 Diagnostics Report ===",
+            f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Power Source: {'AC Connected' if snap.ac_connected else 'Battery'} ({snap.battery_percent}% | {snap.battery_time_str})",
+            f"Battery Health: {snap.battery_health_str}",
+            f"Active Profile: {snap.active_profile.upper()} (Policy: {snap.mode_policy.upper()})",
+            f"Refresh Rate: {snap.refresh_hz} Hz (Supported: {snap.supported_hz})",
+            f"Windows Overlay: {snap.overlay_name} ({snap.overlay_guid})",
+            f"CPU: {snap.cpu_percent:.0f}% | Real Clock: {snap.cpu_freq_mhz:.0f} MHz | DC Cap: {snap.dc_freq_cap_mhz} MHz",
+            f"Memory (RAM): {snap.ram_used_gb:.1f} / {snap.ram_total_gb:.1f} GB ({snap.ram_percent:.0f}%)",
+            f"GPU: {snap.gpu_summary}",
+            f"App Boost Active: {snap.boost_app_name or 'None'}",
+            f"Browsers -> RTX 3050: {self.settings.browsers_on_nvidia_gpu}",
+            "",
+            "--- Recent Events ---",
+            *self.recent_events[-20:],
+        ]
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        self._log_event(f"Diagnostics exported to {target}")
+        return target
+
     def get_snapshot(self) -> SystemSnapshot:
         ac, pct, saver = self.get_power_status()
         cur_hz, supported = self.get_display_info()
         overlay = self.get_overlay_guid()
-        freq = psutil.cpu_freq()
+        self._gpu_monitor.collect()
+        real_mhz = self._gpu_monitor.get_real_cpu_mhz()
+        if real_mhz <= 0:
+            freq = psutil.cpu_freq()
+            real_mhz = round(freq.current, 0) if freq else 0.0
+        vm = psutil.virtual_memory()
         return SystemSnapshot(
             ac_connected=ac,
             battery_percent=pct,
@@ -846,7 +1059,14 @@ class PSPMEngine:
             overlay_guid=overlay,
             overlay_name=OVERLAY_NAMES.get(overlay, overlay),
             cpu_percent=psutil.cpu_percent(interval=0.0),
-            cpu_freq_mhz=round(freq.current, 0) if freq else 0.0,
+            cpu_freq_mhz=real_mhz,
+            ram_percent=vm.percent,
+            ram_used_gb=round(vm.used / (1024 ** 3), 1),
+            ram_total_gb=round(vm.total / (1024 ** 3), 1),
             gpu_summary=self.get_gpu_summary(),
             throttled_count=len(self.throttled_pids),
+            battery_health_str=self.get_battery_health_str(),
+            battery_time_str=self.get_battery_time_str(),
+            boost_app_name=self.get_active_boost_app(),
+            dc_freq_cap_mhz=self._battery_freq_band or self._target_dc_freq_for_battery(pct),
         )

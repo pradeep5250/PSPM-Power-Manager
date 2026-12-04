@@ -116,6 +116,8 @@ def main() -> int:
     parser.add_argument("--tray", action="store_true", help="Run background system tray service (default)")
     parser.add_argument("--gui", action="store_true", help="Open the interactive dashboard window")
     parser.add_argument("--once", action="store_true", help="Evaluate AC/battery state once, apply, and exit")
+    parser.add_argument("--status", action="store_true", help="Print detailed hardware, battery, CPU, RAM, and GPU status")
+    parser.add_argument("--diag", action="store_true", help="Export diagnostics report to pspm_diagnostics.txt")
     parser.add_argument("--mode", choices=["auto", "battery", "performance"], help="Set mode policy and apply")
     parser.add_argument("--restore", action="store_true", help="Restore original Windows defaults and exit")
     parser.add_argument("--install-startup", action="store_true", help="Enable auto-start on Windows login")
@@ -144,6 +146,28 @@ def main() -> int:
     if args.mode:
         engine.settings.mode_policy = args.mode
         engine.settings.save()
+
+    if args.status:
+        import time
+        time.sleep(0.25)
+        snap = engine.get_snapshot()
+        print(
+            f"Power: {'AC' if snap.ac_connected else 'Battery'} ({snap.battery_percent}% | {snap.battery_time_str})\n"
+            f"Battery Health: {snap.battery_health_str}\n"
+            f"Profile: {snap.active_profile.upper()} (Policy: {snap.mode_policy.upper()})\n"
+            f"Display: {snap.refresh_hz}Hz (Supported: {snap.supported_hz})\n"
+            f"Overlay: {snap.overlay_name}\n"
+            f"CPU: {snap.cpu_percent:.0f}% @ {snap.cpu_freq_mhz:.0f} MHz | DC Cap: {snap.dc_freq_cap_mhz} MHz\n"
+            f"RAM: {snap.ram_used_gb:.1f} / {snap.ram_total_gb:.1f} GB ({snap.ram_percent:.0f}%)\n"
+            f"GPU: {snap.gpu_summary}\n"
+            f"App Boost: {snap.boost_app_name or 'None'}"
+        )
+        return 0
+
+    if args.diag:
+        path = engine.export_diagnostics()
+        print(f"Diagnostics exported to: {path}")
+        return 0
 
     if args.once:
         profile = engine.evaluate_and_apply(force=True)

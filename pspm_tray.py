@@ -29,6 +29,8 @@ ID_OPEN_DASHBOARD = 1001
 ID_MODE_AUTO = 1002
 ID_MODE_BATTERY = 1003
 ID_MODE_PERFORMANCE = 1004
+ID_TOGGLE_BAT_HZ = 1007
+ID_TOGGLE_ALERTS = 1008
 ID_RESTORE_DEFAULTS = 1005
 ID_EXIT = 1006
 
@@ -71,6 +73,7 @@ class PSPMTrayApp:
         self._tray_added: bool = False
         self._tray_warned: bool = False
         self._last_tooltip: str = ""
+        self._last_notified_profile: Optional[str] = self.engine.active_profile
         self._msg_taskbar_created: int = win32gui.RegisterWindowMessage("TaskbarCreated")
 
     def _load_hicon(self, path: Path) -> int:
@@ -114,12 +117,40 @@ class PSPMTrayApp:
                 self._tray_warned = True
                 self.engine._log_event(f"Tray icon unavailable in current session: {exc}", "warning")
 
+    def _show_balloon(self, title: str, msg: str) -> None:
+        if not self.hwnd or not self._tray_added or not self.engine.settings.show_notifications:
+            return
+        nid = (
+            self.hwnd,
+            0,
+            win32gui.NIF_INFO,
+            WM_TRAYICON,
+            self._get_current_hicon(),
+            self._get_tooltip(),
+            msg[:255],
+            3000,
+            title[:63],
+            win32gui.NIIF_INFO,
+        )
+        try:
+            win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, nid)
+        except Exception:
+            pass
+
     def _update_tray_icon(self) -> None:
         if not self.hwnd:
             return
         if not self._tray_added:
             self._add_tray_icon()
             return
+        cur_prof = self.engine.active_profile
+        if cur_prof and cur_prof != self._last_notified_profile:
+            self._last_notified_profile = cur_prof
+            hz = self.engine.get_current_refresh_hz()
+            if cur_prof == "battery":
+                self._show_balloon("PSPM 2.0 — Battery Mode", f"Switched to {hz}Hz • Balanced CPU guard")
+            else:
+                self._show_balloon("PSPM 2.0 — Performance Mode", f"AC Connected: {hz}Hz • Best Performance")
         tip = self._get_tooltip()
         if tip == self._last_tooltip:
             return
@@ -160,6 +191,19 @@ class PSPMTrayApp:
             win32con.MF_STRING | (win32con.MF_CHECKED if policy == "performance" else 0),
             ID_MODE_PERFORMANCE,
             "Force Performance Mode (120Hz)",
+        )
+        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING,
+            ID_TOGGLE_BAT_HZ,
+            f"Battery Refresh Rate: {self.engine.settings.battery_refresh_hz}Hz (Toggle 60/120)",
+        )
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if self.engine.settings.show_notifications else 0),
+            ID_TOGGLE_ALERTS,
+            "Tray Mode-Switch Alerts",
         )
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, win32con.MF_STRING, ID_RESTORE_DEFAULTS, "Restore Windows Defaults")
@@ -246,6 +290,16 @@ class PSPMTrayApp:
                 self.engine.settings.save()
                 self.engine.evaluate_and_apply(force=True)
                 self._update_tray_icon()
+            elif cmd == ID_TOGGLE_BAT_HZ:
+                self.engine.settings.battery_refresh_hz = (
+                    120 if self.engine.settings.battery_refresh_hz == 60 else 60
+                )
+                self.engine.settings.save()
+                self.engine.evaluate_and_apply(force=True)
+                self._update_tray_icon()
+            elif cmd == ID_TOGGLE_ALERTS:
+                self.engine.settings.show_notifications = not self.engine.settings.show_notifications
+                self.engine.settings.save()
             elif cmd == ID_RESTORE_DEFAULTS:
                 self.engine.settings.mode_policy = "auto"
                 self.engine.settings.save()
