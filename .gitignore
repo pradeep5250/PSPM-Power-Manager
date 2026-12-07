@@ -3,9 +3,11 @@ __pycache__/
 build/
 dist/
 *.spec
+*.exe
 pspm.log
 pspm_backup.json
 pspm_settings.json
 .pspm_*.ico
 .pspm.pid
+.pspm_toast.pid
 pspm_diagnostics.txt

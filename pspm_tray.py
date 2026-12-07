@@ -12,9 +12,10 @@ from typing import Callable, Optional, Tuple
 
 from PIL import Image, ImageDraw
 
-from pspm_config import APP_NAME, BASE_DIR
+from pspm_config import APP_NAME, DATA_DIR, normalize_temp_control
 from pspm_engine import PSPMEngine
 from pspm_gui import PSPMDashboard
+from pspm_toast import show_toast_async
 
 WM_TRAYICON = win32con.WM_USER + 20
 WM_UPDATE_TRAY = win32con.WM_USER + 21
@@ -31,24 +32,36 @@ ID_MODE_BATTERY = 1003
 ID_MODE_PERFORMANCE = 1004
 ID_TOGGLE_BAT_HZ = 1007
 ID_TOGGLE_ALERTS = 1008
+ID_TOGGLE_AC_14CORE = 1009
+ID_TEMP_AUTO = 1010
+ID_TEMP_GAME = 1011
+ID_TEMP_UNCAPPED = 1012
 ID_RESTORE_DEFAULTS = 1005
 ID_EXIT = 1006
 
-ICON_BATTERY_PATH = BASE_DIR / ".pspm_battery.ico"
-ICON_PERF_PATH = BASE_DIR / ".pspm_perf.ico"
+ICON_BATTERY_PATH = DATA_DIR / ".pspm_v2_battery.ico"
+ICON_PERF_PATH = DATA_DIR / ".pspm_v2_perf.ico"
+ICON_COOL_PATH = DATA_DIR / ".pspm_v2_cool.ico"
 
 
 def _ensure_icons() -> None:
-    """Generate crisp 32x32 tray icons for Battery (green) and Performance (blue)."""
-    for path, color in ((ICON_BATTERY_PATH, (16, 185, 129)), (ICON_PERF_PATH, (59, 130, 246))):
+    """Generate crisp supersampled anti-aliased tray icons for Battery, Game Mode, and Performance."""
+    specs = (
+        (ICON_BATTERY_PATH, (16, 185, 129), (10, 46, 34)),
+        (ICON_PERF_PATH, (56, 189, 248), (15, 41, 66)),
+        (ICON_COOL_PATH, (45, 212, 191), (11, 46, 43)),
+    )
+    for path, ring_rgb, fill_rgb in specs:
         if path.exists():
             continue
-        img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        sz = 128
+        img = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
-        draw.ellipse((2, 2, 30, 30), fill=color)
-        # Lightning bolt / power symbol in white
-        draw.polygon([(17, 6), (10, 17), (15, 17), (14, 26), (22, 15), (17, 15)], fill=(255, 255, 255))
-        img.save(path, format="ICO", sizes=[(32, 32), (16, 16)])
+        draw.ellipse((6, 6, sz - 6, sz - 6), fill=fill_rgb + (255,), outline=ring_rgb + (255,), width=10)
+        # Sleek crisp lightning glyph
+        bolt = [(68, 22), (38, 68), (62, 68), (56, 106), (90, 58), (66, 58)]
+        draw.polygon(bolt, fill=(248, 250, 252, 255))
+        img.save(path, format="ICO", sizes=[(48, 48), (32, 32), (16, 16)])
 
 
 class PSPMTrayApp:
@@ -70,10 +83,13 @@ class PSPMTrayApp:
         self.hwnd: Optional[int] = None
         self._hicon_battery: Optional[int] = None
         self._hicon_perf: Optional[int] = None
+        self._hicon_cool: Optional[int] = None
         self._tray_added: bool = False
         self._tray_warned: bool = False
         self._last_tooltip: str = ""
+        self._last_icon_key: str = ""
         self._last_notified_profile: Optional[str] = self.engine.active_profile
+        self._last_cool_state: Optional[bool] = self.engine.is_ac_game_mode_active() if self.engine.active_profile == "performance" else None
         self._msg_taskbar_created: int = win32gui.RegisterWindowMessage("TaskbarCreated")
 
     def _load_hicon(self, path: Path) -> int:
@@ -82,15 +98,29 @@ class PSPMTrayApp:
             win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE,
         )
 
-    def _get_current_hicon(self) -> int:
+    def _get_current_icon_key(self) -> str:
         if self.engine.active_profile == "battery":
+            return "battery"
+        if self.engine.is_ac_game_mode_active():
+            return "cool"
+        return "perf"
+
+    def _get_current_hicon(self) -> int:
+        key = self._get_current_icon_key()
+        if key == "battery":
             return self._hicon_battery or 0
+        if key == "cool":
+            return self._hicon_cool or self._hicon_perf or 0
         return self._hicon_perf or 0
 
     def _get_tooltip(self) -> str:
         ac, pct, _ = self.engine.get_power_status()
         hz = self.engine.get_current_refresh_hz()
         prof = (self.engine.active_profile or "auto").title()
+        if self.engine.active_profile == "performance" and self.engine.is_ac_game_mode_active():
+            t_min = self.engine.settings.ac_game_temp_min_c
+            t_max = self.engine.settings.ac_game_temp_max_c
+            prof = f"{t_min}–{t_max}°C Game"
         src = "AC" if ac else "Battery"
         tip = f"{APP_NAME}: {prof} ({src} {pct}% | {hz}Hz)"
         return tip[:127]
@@ -117,8 +147,14 @@ class PSPMTrayApp:
                 self._tray_warned = True
                 self.engine._log_event(f"Tray icon unavailable in current session: {exc}", "warning")
 
-    def _show_balloon(self, title: str, msg: str) -> None:
-        if not self.hwnd or not self._tray_added or not self.engine.settings.show_notifications:
+    def _show_balloon(
+        self, title: str, msg: str, chips: Optional[list[str]] = None, mode: str = "perf"
+    ) -> None:
+        if not self.engine.settings.show_notifications:
+            return
+        if show_toast_async(title=title, subtitle=msg, chips=chips, mode=mode):
+            return
+        if not self.hwnd or not self._tray_added:
             return
         nid = (
             self.hwnd,
@@ -144,15 +180,69 @@ class PSPMTrayApp:
             self._add_tray_icon()
             return
         cur_prof = self.engine.active_profile
+        cool_now = self.engine.is_ac_game_mode_active() if cur_prof == "performance" else None
+        hz = self.engine.get_current_refresh_hz()
+        t_min = self.engine.settings.ac_game_temp_min_c
+        t_max = self.engine.settings.ac_game_temp_max_c
+        p_mhz, e_mhz = self.engine._get_effective_game_clocks()
+        cool_chip = f"{p_mhz / 1000:.1f} / {e_mhz / 1000:.1f} GHz"
         if cur_prof and cur_prof != self._last_notified_profile:
             self._last_notified_profile = cur_prof
-            hz = self.engine.get_current_refresh_hz()
+            self._last_cool_state = cool_now
             if cur_prof == "battery":
-                self._show_balloon("PSPM 2.0 — Battery Mode", f"Switched to {hz}Hz • Balanced CPU guard")
+                _, pct, _ = self.engine.get_power_status()
+                self._show_balloon(
+                    "Battery Eco Mode",
+                    f"Switched to {hz}Hz • Balanced CPU voltage guard",
+                    chips=[f"{pct}% Battery", f"{hz}Hz", "PROCHOT Guard"],
+                    mode="battery",
+                )
+            elif cool_now:
+                game = self.engine.get_active_game_app()
+                sub = (
+                    f"Game detected ({game}) • CPU {t_min}–{t_max}°C (GPU Uncapped)"
+                    if game
+                    else f"Manual {t_min}–{t_max}°C CPU Lock (GPU Uncapped)"
+                )
+                self._show_balloon(
+                    f"Game Mode ({t_min}–{t_max}°C CPU)",
+                    sub,
+                    chips=[f"{hz}Hz", f"CPU {t_min}–{t_max}°C", cool_chip],
+                    mode="cool",
+                )
             else:
-                self._show_balloon("PSPM 2.0 — Performance Mode", f"AC Connected: {hz}Hz • Best Performance")
+                mode_tag = "14-Core Uncapped" if self.engine.settings.ac_14core_full_performance else "Best Performance"
+                self._show_balloon(
+                    "Performance Mode Active",
+                    f"AC Connected • {mode_tag} across all cores",
+                    chips=[f"{hz}Hz", "14 Cores Active", mode_tag],
+                    mode="perf",
+                )
+        elif cur_prof == "performance" and cool_now != self._last_cool_state:
+            self._last_cool_state = cool_now
+            game = self.engine.get_active_game_app()
+            if cool_now:
+                sub = (
+                    f"Game detected ({game}) • CPU {t_min}–{t_max}°C (GPU Uncapped)"
+                    if game
+                    else f"Manual {t_min}–{t_max}°C CPU Lock (GPU Uncapped)"
+                )
+                self._show_balloon(
+                    f"Game Mode ({t_min}–{t_max}°C CPU)",
+                    sub,
+                    chips=[f"{hz}Hz", "GPU Free", cool_chip],
+                    mode="cool",
+                )
+            else:
+                self._show_balloon(
+                    "14-Core Full Boost Restored",
+                    "Game closed • Returned to uncapped AC turbo",
+                    chips=[f"{hz}Hz", "14 Cores Active", "Uncapped"],
+                    mode="perf",
+                )
         tip = self._get_tooltip()
-        if tip == self._last_tooltip:
+        icon_key = self._get_current_icon_key()
+        if tip == self._last_tooltip and icon_key == self._last_icon_key:
             return
         nid = (
             self.hwnd,
@@ -165,6 +255,7 @@ class PSPMTrayApp:
         try:
             win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, nid)
             self._last_tooltip = tip
+            self._last_icon_key = icon_key
         except Exception:
             self._tray_added = False
 
@@ -191,6 +282,35 @@ class PSPMTrayApp:
             win32con.MF_STRING | (win32con.MF_CHECKED if policy == "performance" else 0),
             ID_MODE_PERFORMANCE,
             "Force Performance Mode (120Hz)",
+        )
+        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if self.engine.settings.ac_14core_full_performance else 0),
+            ID_TOGGLE_AC_14CORE,
+            "AC 14-Core Full Performance",
+        )
+        t_mode = normalize_temp_control(self.engine.settings.ac_temp_control)
+        t_min = self.engine.settings.ac_game_temp_min_c
+        t_max = self.engine.settings.ac_game_temp_max_c
+        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if t_mode == "auto" else 0),
+            ID_TEMP_AUTO,
+            f"CPU Temp: Auto ({t_min}–{t_max}°C on Games)",
+        )
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if t_mode == "game" else 0),
+            ID_TEMP_GAME,
+            f"CPU Temp: Game Mode ({t_min}–{t_max}°C Lock)",
+        )
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if t_mode == "uncapped" else 0),
+            ID_TEMP_UNCAPPED,
+            "CPU Temp: Uncapped Max Boost",
         )
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(
@@ -277,32 +397,47 @@ class PSPMTrayApp:
                 self._open_dashboard_async()
             elif cmd == ID_MODE_AUTO:
                 self.engine.settings.mode_policy = "auto"
-                self.engine.settings.save()
+                self.engine.save_settings()
                 self.engine.evaluate_and_apply(force=True)
                 self._update_tray_icon()
             elif cmd == ID_MODE_BATTERY:
                 self.engine.settings.mode_policy = "battery"
-                self.engine.settings.save()
+                self.engine.save_settings()
                 self.engine.evaluate_and_apply(force=True)
                 self._update_tray_icon()
             elif cmd == ID_MODE_PERFORMANCE:
                 self.engine.settings.mode_policy = "performance"
-                self.engine.settings.save()
+                self.engine.save_settings()
                 self.engine.evaluate_and_apply(force=True)
                 self._update_tray_icon()
             elif cmd == ID_TOGGLE_BAT_HZ:
                 self.engine.settings.battery_refresh_hz = (
                     120 if self.engine.settings.battery_refresh_hz == 60 else 60
                 )
-                self.engine.settings.save()
+                self.engine.save_settings()
+                self.engine.evaluate_and_apply(force=True)
+                self._update_tray_icon()
+            elif cmd == ID_TOGGLE_AC_14CORE:
+                self.engine.settings.ac_14core_full_performance = not self.engine.settings.ac_14core_full_performance
+                self.engine.save_settings()
+                self.engine.evaluate_and_apply(force=True)
+                self._update_tray_icon()
+            elif cmd in (ID_TEMP_AUTO, ID_TEMP_GAME, ID_TEMP_UNCAPPED):
+                mode_map = {
+                    ID_TEMP_AUTO: "auto",
+                    ID_TEMP_GAME: "game",
+                    ID_TEMP_UNCAPPED: "uncapped",
+                }
+                self.engine.settings.ac_temp_control = mode_map[cmd]
+                self.engine.save_settings()
                 self.engine.evaluate_and_apply(force=True)
                 self._update_tray_icon()
             elif cmd == ID_TOGGLE_ALERTS:
                 self.engine.settings.show_notifications = not self.engine.settings.show_notifications
-                self.engine.settings.save()
+                self.engine.save_settings()
             elif cmd == ID_RESTORE_DEFAULTS:
                 self.engine.settings.mode_policy = "auto"
-                self.engine.settings.save()
+                self.engine.save_settings()
                 self.engine.restore_windows_defaults()
                 self._update_tray_icon()
             elif cmd == ID_EXIT:
@@ -325,6 +460,7 @@ class PSPMTrayApp:
         _ensure_icons()
         self._hicon_battery = self._load_hicon(ICON_BATTERY_PATH)
         self._hicon_perf = self._load_hicon(ICON_PERF_PATH)
+        self._hicon_cool = self._load_hicon(ICON_COOL_PATH)
 
         # Apply initial profile immediately
         self.engine.evaluate_and_apply(force=True)

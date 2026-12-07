@@ -11,14 +11,35 @@ from typing import Dict, List, Set
 
 APP_NAME = "PSPM 2.0"
 APP_TITLE = "PSPM 2.0 — Dell G15 5530 Power & Performance Manager"
+APP_VERSION = "2.0.0"
+APP_PUBLISHER = "PSPM Studio"
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
+    BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
 else:
     BASE_DIR = Path(__file__).resolve().parent
-CONFIG_FILE = BASE_DIR / "pspm_settings.json"
-BACKUP_FILE = BASE_DIR / "pspm_backup.json"
-LOG_FILE = BASE_DIR / "pspm.log"
+    BUNDLE_DIR = BASE_DIR
+
+
+def _resolve_data_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        try:
+            probe = BASE_DIR / ".pspm_write_probe"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+            return BASE_DIR
+        except OSError:
+            fallback = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PSPM 2.0"
+            fallback.mkdir(parents=True, exist_ok=True)
+            return fallback
+    return BASE_DIR
+
+
+DATA_DIR = _resolve_data_dir()
+CONFIG_FILE = DATA_DIR / "pspm_settings.json"
+BACKUP_FILE = DATA_DIR / "pspm_backup.json"
+LOG_FILE = DATA_DIR / "pspm.log"
 
 # Windows 11 Power Mode Overlay GUIDs (used with powrprof.dll PowerSetActiveOverlayScheme)
 OVERLAY_POWER_EFFICIENCY = "961cc777-2547-4f9d-8174-7d86181b8a7a"
@@ -110,11 +131,87 @@ DEFAULT_APP_BOOST_LIST: List[str] = [
     "capcut.exe",
     "ghostoftsushima.exe",
     "gta5.exe",
+    "gta5_enhanced.exe",
     "sp22-cod.exe",
     "speed.exe",
+    "re9.exe",
+    "god of war iii.exe",
+    "spartanport.exe",
     "blender.exe",
     "obs64.exe",
 ]
+
+# Games only (used when CPU Thermal Control is "auto" to hold 80-85C CPU-only while gaming)
+DEFAULT_GAME_LIST: List[str] = [
+    "ghostoftsushima.exe",
+    "gta5.exe",
+    "gta5_enhanced.exe",
+    "playgtav.exe",
+    "sp22-cod.exe",
+    "cod.exe",
+    "speed.exe",
+    "nfsmw.exe",
+    "re9.exe",
+    "re4.exe",
+    "re2.exe",
+    "re3.exe",
+    "re7.exe",
+    "re8.exe",
+    "god of war iii.exe",
+    "spartanport.exe",
+    "gow.exe",
+    "gowr.exe",
+    "shadps4.exe",
+    "rpcs3.exe",
+    "rdr2.exe",
+    "cyberpunk2077.exe",
+    "eldenring.exe",
+    "valorant-win64-shipping.exe",
+    "cs2.exe",
+    "fortniteclient-win64-shipping.exe",
+    "witcher3.exe",
+    "fc24.exe",
+    "fc25.exe",
+]
+
+# Apps/utilities that must never trigger Game 80-85C mode even when using RTX 3050
+NON_GAME_GPU_APPS: Set[str] = {
+    "capcut.exe",
+    "blender.exe",
+    "obs64.exe",
+    "obs32.exe",
+    "premiere pro.exe",
+    "adobe premiere pro.exe",
+    "afterfx.exe",
+    "davinci resolve.exe",
+    "resolve.exe",
+    "brave.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "code.exe",
+    "antigravity.exe",
+    "dwm.exe",
+    "explorer.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "textinputhost.exe",
+    "taskmgr.exe",
+    "awcc.exe",
+    "awccoverlay.exe",
+    "python.exe",
+    "pythonw.exe",
+}
+
+
+def normalize_temp_control(value: str | None) -> str:
+    """Normalize AC CPU thermal policy to 'auto', 'game' (80-85C CPU-only), or 'uncapped'."""
+    raw = (value or "auto").strip().lower()
+    if raw == "uncapped":
+        return "uncapped"
+    if raw in ("game", "85c", "80-85c", "80_85c", "75c", "cool"):
+        return "game"
+    return "auto"
 
 
 @dataclass
@@ -124,8 +221,16 @@ class PSPMSettings:
     performance_refresh_hz: int = 120
     battery_cpu_min_pct: int = 5
     battery_cpu_max_pct: int = 100
-    performance_cpu_min_pct: int = 5
+    performance_cpu_min_pct: int = 100
     performance_cpu_max_pct: int = 100
+    ac_14core_full_performance: bool = True
+    ac_temp_control: str = "auto"  # "auto" (80-85C CPU-only in games) | "game" (always 80-85C) | "uncapped"
+    ac_game_temp_min_c: int = 80
+    ac_game_temp_max_c: int = 85
+    ac_game_p_freq_mhz: int = 3700
+    ac_game_e_freq_mhz: int = 2900
+    ac_game_max_pct: int = 100
+    ac_game_adaptive_cpu: bool = True
     enable_battery_saver_on_dc: bool = False
     manage_background_ecoqos: bool = False
     manage_gpu_preferences: bool = True
@@ -140,6 +245,9 @@ class PSPMSettings:
     app_boost_list: List[str] = field(
         default_factory=lambda: list(DEFAULT_APP_BOOST_LIST)
     )
+    game_cool_list: List[str] = field(
+        default_factory=lambda: list(DEFAULT_GAME_LIST)
+    )
 
     @classmethod
     def load(cls) -> "PSPMSettings":
@@ -148,7 +256,14 @@ class PSPMSettings:
                 data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
                 valid_fields = {f for f in cls.__dataclass_fields__}
                 filtered = {k: v for k, v in data.items() if k in valid_fields}
-                return cls(**filtered)
+                obj = cls(**filtered)
+                obj.ac_temp_control = normalize_temp_control(obj.ac_temp_control)
+                obj.ac_game_temp_min_c = max(70, min(90, int(obj.ac_game_temp_min_c)))
+                obj.ac_game_temp_max_c = max(obj.ac_game_temp_min_c, min(95, int(obj.ac_game_temp_max_c)))
+                obj.ac_game_p_freq_mhz = max(2400, min(4600, int(obj.ac_game_p_freq_mhz)))
+                obj.ac_game_e_freq_mhz = max(1800, min(3600, int(obj.ac_game_e_freq_mhz)))
+                obj.ac_game_max_pct = max(85, min(100, int(obj.ac_game_max_pct)))
+                return obj
             except Exception:
                 pass
         return cls()
