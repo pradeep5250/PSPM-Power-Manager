@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw
 from pspm_config import APP_NAME, DATA_DIR, normalize_nvidia_gpu_mode, normalize_temp_control
 from pspm_engine import PSPMEngine, is_admin, run_elevated_self
 from pspm_gui import PSPMDashboard
-from pspm_toast import show_toast_async
+from pspm_toast import prewarm_toast_host, show_toast_async
 
 WM_TRAYICON = win32con.WM_USER + 20
 WM_UPDATE_TRAY = win32con.WM_USER + 21
@@ -51,6 +51,8 @@ ICON_COOL_PATH = DATA_DIR / ".pspm_v2_cool.ico"
 
 def _ensure_icons() -> None:
     """Generate crisp supersampled anti-aliased tray icons for Battery, Game Mode, and Performance."""
+    if ICON_BATTERY_PATH.exists() and ICON_PERF_PATH.exists() and ICON_COOL_PATH.exists():
+        return
     specs = (
         (ICON_BATTERY_PATH, (16, 185, 129), (10, 46, 34)),
         (ICON_PERF_PATH, (56, 189, 248), (15, 41, 66)),
@@ -216,11 +218,12 @@ class PSPMTrayApp:
                     mode="cool",
                 )
             else:
-                mode_tag = "14-Core Uncapped" if self.engine.settings.ac_14core_full_performance else "Best Performance"
+                mode_tag = "14-Core Uncapped" if self.engine.settings.ac_14core_full_performance else "Plugged-In Native"
+                core_chip = "14 Cores Active" if self.engine.settings.ac_14core_full_performance else "GPU & Turbo Free"
                 self._show_balloon(
                     "Performance Mode Active",
                     f"AC Connected • {mode_tag} across all cores",
-                    chips=[f"{hz}Hz", "14 Cores Active", mode_tag],
+                    chips=[f"{hz}Hz", core_chip, mode_tag],
                     mode="perf",
                 )
         elif cur_prof == "performance" and cool_now != self._last_cool_state:
@@ -233,16 +236,19 @@ class PSPMTrayApp:
                     else f"Manual {t_min}–{t_max}°C CPU Lock (GPU Uncapped)"
                 )
                 self._show_balloon(
-                    f"Game Mode ({t_min}–{t_max}°C CPU)",
+                    f"Smart Cool ({t_min}–{t_max}°C CPU)",
                     sub,
                     chips=[f"{hz}Hz", "GPU Free", cool_chip],
                     mode="cool",
                 )
             else:
+                full_14core = self.engine.settings.ac_14core_full_performance
+                restore_title = "14-Core Full Boost Restored" if full_14core else "Plugged-In Native Boost"
+                restore_chip = "14 Cores Uncapped" if full_14core else "Native Boost"
                 self._show_balloon(
-                    "14-Core Full Boost Restored",
+                    restore_title,
                     "Game closed • Returned to uncapped AC turbo",
-                    chips=[f"{hz}Hz", "14 Cores Active", "Uncapped"],
+                    chips=[f"{hz}Hz", restore_chip, "GPU Free"],
                     mode="perf",
                 )
         tip = self._get_tooltip()
@@ -378,14 +384,17 @@ class PSPMTrayApp:
     def _open_dashboard_async(self) -> None:
         threading.Thread(target=self.dashboard.show, daemon=True).start()
 
+    def _post_tray_update(self) -> None:
+        if self.hwnd:
+            try:
+                win32gui.PostMessage(self.hwnd, WM_UPDATE_TRAY, 0, 0)
+            except Exception:
+                pass
+
     def _evaluate_async(self, force: bool = False) -> None:
         def _worker() -> None:
             self.engine.evaluate_and_apply(force=force)
-            if self.hwnd:
-                try:
-                    win32gui.PostMessage(self.hwnd, WM_UPDATE_TRAY, 0, 0)
-                except Exception:
-                    pass
+            self._post_tray_update()
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -435,30 +444,25 @@ class PSPMTrayApp:
             elif cmd == ID_MODE_AUTO:
                 self.engine.settings.mode_policy = "auto"
                 self.engine.save_settings()
-                self.engine.evaluate_and_apply(force=True)
-                self._update_tray_icon()
+                self._evaluate_async(force=True)
             elif cmd == ID_MODE_BATTERY:
                 self.engine.settings.mode_policy = "battery"
                 self.engine.save_settings()
-                self.engine.evaluate_and_apply(force=True)
-                self._update_tray_icon()
+                self._evaluate_async(force=True)
             elif cmd == ID_MODE_PERFORMANCE:
                 self.engine.settings.mode_policy = "performance"
                 self.engine.save_settings()
-                self.engine.evaluate_and_apply(force=True)
-                self._update_tray_icon()
+                self._evaluate_async(force=True)
             elif cmd == ID_TOGGLE_BAT_HZ:
                 self.engine.settings.battery_refresh_hz = (
                     120 if self.engine.settings.battery_refresh_hz == 60 else 60
                 )
                 self.engine.save_settings()
-                self.engine.evaluate_and_apply(force=True)
-                self._update_tray_icon()
+                self._evaluate_async(force=True)
             elif cmd == ID_TOGGLE_AC_14CORE:
                 self.engine.settings.ac_14core_full_performance = not self.engine.settings.ac_14core_full_performance
                 self.engine.save_settings()
-                self.engine.evaluate_and_apply(force=True)
-                self._update_tray_icon()
+                self._evaluate_async(force=True)
             elif cmd in (ID_TEMP_AUTO, ID_TEMP_GAME, ID_TEMP_UNCAPPED):
                 mode_map = {
                     ID_TEMP_AUTO: "auto",
@@ -467,8 +471,7 @@ class PSPMTrayApp:
                 }
                 self.engine.settings.ac_temp_control = mode_map[cmd]
                 self.engine.save_settings()
-                self.engine.evaluate_and_apply(force=True)
-                self._update_tray_icon()
+                self._evaluate_async(force=True)
             elif cmd in (ID_GPU_AUTO, ID_GPU_ON, ID_GPU_OFF):
                 g_map = {
                     ID_GPU_AUTO: "auto",
@@ -503,6 +506,7 @@ class PSPMTrayApp:
 
         if msg == win32con.WM_DESTROY:
             ctypes.windll.user32.KillTimer(hwnd, TIMER_ID_POLL)
+            ctypes.windll.user32.KillTimer(hwnd, TIMER_ID_BOOT_CHECK)
             try:
                 win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (hwnd, 0))
             except Exception:
@@ -526,9 +530,6 @@ class PSPMTrayApp:
         self._hicon_perf = self._load_hicon(ICON_PERF_PATH)
         self._hicon_cool = self._load_hicon(ICON_COOL_PATH)
 
-        # Apply initial profile immediately
-        self.engine.evaluate_and_apply(force=True)
-
         wc = win32gui.WNDCLASS()
         wc.hInstance = win32api.GetModuleHandle(None)
         wc.lpszClassName = "PSPM2TrayWindow"
@@ -548,10 +549,14 @@ class PSPMTrayApp:
         except Exception:
             pass
 
+        # Show tray icon immediately on boot while profile & warm toast host start asynchronously
         self._add_tray_icon()
+        self.engine.on_fast_profile_applied = self._post_tray_update
+        prewarm_toast_host()
+        self._evaluate_async(force=True)
 
-        poll_ms = int(max(2.0, self.engine.settings.poll_interval_seconds) * 1000)
+        poll_ms = int(max(1.0, self.engine.settings.poll_interval_seconds) * 1000)
         ctypes.windll.user32.SetTimer(self.hwnd, TIMER_ID_POLL, poll_ms, None)
-        ctypes.windll.user32.SetTimer(self.hwnd, TIMER_ID_BOOT_CHECK, 3500, None)
+        ctypes.windll.user32.SetTimer(self.hwnd, TIMER_ID_BOOT_CHECK, 900, None)
 
         win32gui.PumpMessages()

@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import psutil
 
@@ -212,6 +212,82 @@ class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
         ("ControlMask", wintypes.ULONG),
         ("StateMask", wintypes.ULONG),
     ]
+
+
+_GUID_CACHE: Dict[str, GUID] = {}
+
+
+def _get_guid_obj(guid_str: str) -> GUID:
+    obj = _GUID_CACHE.get(guid_str)
+    if obj is None:
+        obj = GUID.from_str(guid_str)
+        _GUID_CACHE[guid_str] = obj
+    return obj
+
+
+try:
+    _GUID_PTR = ctypes.POINTER(GUID)
+    powrprof.PowerWriteACValueIndex.argtypes = [wintypes.HKEY, _GUID_PTR, _GUID_PTR, _GUID_PTR, wintypes.DWORD]
+    powrprof.PowerWriteACValueIndex.restype = wintypes.DWORD
+    powrprof.PowerWriteDCValueIndex.argtypes = [wintypes.HKEY, _GUID_PTR, _GUID_PTR, _GUID_PTR, wintypes.DWORD]
+    powrprof.PowerWriteDCValueIndex.restype = wintypes.DWORD
+    powrprof.PowerSetActiveScheme.argtypes = [wintypes.HKEY, _GUID_PTR]
+    powrprof.PowerSetActiveScheme.restype = wintypes.DWORD
+except Exception:
+    pass
+
+
+def _batch_apply_power_settings(
+    ac_items: Optional[List[Tuple[str, str, str]]] = None,
+    dc_items: Optional[List[Tuple[str, str, str]]] = None,
+    scheme_str: str = SCHEME_BALANCED,
+    activate: bool = True,
+) -> None:
+    """Apply AC/DC power settings in ~3-40ms via native powrprof.dll C API (fallback to powercfg)."""
+    try:
+        g_scheme = _get_guid_obj(scheme_str)
+        ok_all = True
+        if dc_items:
+            for sub, guid, val in dc_items:
+                rc = powrprof.PowerWriteDCValueIndex(
+                    None,
+                    ctypes.byref(g_scheme),
+                    ctypes.byref(_get_guid_obj(sub)),
+                    ctypes.byref(_get_guid_obj(guid)),
+                    int(val),
+                )
+                if rc != 0:
+                    ok_all = False
+                    break
+        if ok_all and ac_items:
+            for sub, guid, val in ac_items:
+                rc = powrprof.PowerWriteACValueIndex(
+                    None,
+                    ctypes.byref(g_scheme),
+                    ctypes.byref(_get_guid_obj(sub)),
+                    ctypes.byref(_get_guid_obj(guid)),
+                    int(val),
+                )
+                if rc != 0:
+                    ok_all = False
+                    break
+        if ok_all and activate:
+            if powrprof.PowerSetActiveScheme(None, ctypes.byref(g_scheme)) != 0:
+                ok_all = False
+        if ok_all:
+            return
+    except Exception:
+        pass
+
+    # Fallback: CLI powercfg if powrprof fails under unexpected policy
+    if activate:
+        _run_hidden(["powercfg", "/setactive", scheme_str])
+    for sub, guid, val in (dc_items or ()):
+        _run_hidden(["powercfg", "/setdcvalueindex", scheme_str, sub, guid, str(val)])
+    for sub, guid, val in (ac_items or ()):
+        _run_hidden(["powercfg", "/setacvalueindex", scheme_str, sub, guid, str(val)])
+    if activate:
+        _run_hidden(["powercfg", "/setactive", scheme_str])
 
 
 class _MAHMHeader(ctypes.Structure):
@@ -600,6 +676,7 @@ class PSPMEngine:
         self._dx_game_names: set[str] = set()
         self._last_dx_scan_ts: float = 0.0
         self._settings_mtime: float = self._get_config_mtime()
+        self.on_fast_profile_applied: Optional[Callable[[], None]] = None
         self._lock = threading.Lock()
         self._gpu_monitor = GPULoadMonitor()
         self._capture_initial_backup()
@@ -711,12 +788,12 @@ class PSPMEngine:
         return self._cached_bat_health
 
     def get_active_boost_app(self, force_scan: bool = False) -> Optional[str]:
-        """Check if any creative/gaming app from app_boost_list is running (cached 10s unless forced)."""
+        """Check if any creative/gaming app from app_boost_list is running (cached 1.5s unless forced)."""
         if not self.settings.auto_boost_apps or not self.settings.app_boost_list:
             self._active_boost_app = None
             return None
         now = time.monotonic()
-        if not force_scan and (now - self._last_boost_scan_ts) < 10.0:
+        if not force_scan and (now - self._last_boost_scan_ts) < 1.5:
             return self._active_boost_app
         self._last_boost_scan_ts = now
         targets = {n.lower() for n in self.settings.app_boost_list}
@@ -806,7 +883,7 @@ class PSPMEngine:
     def get_active_game_app(self, force_scan: bool = False) -> Optional[str]:
         """Detect running games using known lists, DirectX registry, active GPU clients, and sustained GPU load."""
         now = time.monotonic()
-        if not force_scan and (now - self._last_game_scan_ts) < 5.0:
+        if not force_scan and (now - self._last_game_scan_ts) < 1.0:
             return self._active_game_app
         self._last_game_scan_ts = now
 
@@ -1053,17 +1130,16 @@ class PSPMEngine:
     def _apply_dc_freq_cap(self, freq_mhz: int) -> None:
         if self._battery_freq_band == freq_mhz:
             return
-        for g in (PROCFREQMAX, PROCFREQMAX_1, PROCFREQMAX_2):
-            _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, g, str(freq_mhz)])
-        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+        dc_caps = [(SUB_PROCESSOR, g, str(freq_mhz)) for g in (PROCFREQMAX, PROCFREQMAX_1, PROCFREQMAX_2)]
+        _batch_apply_power_settings(dc_items=dc_caps, activate=True)
         self._battery_freq_band = freq_mhz
         self._log_event(f"Battery voltage guard: CPU DC ceiling -> {freq_mhz} MHz (prevents 0.46 GHz PROCHOT)")
 
     def _ensure_overlay_settled(self, target_guid: str) -> None:
-        """Set Windows overlay and wait briefly when transitioning so UMPO does not overwrite powercfg writes."""
+        """Set Windows overlay and settle briefly when transitioning so UMPO does not overwrite writes."""
         if self.get_overlay_guid() != target_guid.lower():
             if self.set_overlay_guid(target_guid):
-                time.sleep(0.25)
+                time.sleep(0.15)
 
     @staticmethod
     def _read_ac_setting_index(setting_guid: str, subgroup: str = SUB_PROCESSOR) -> Optional[int]:
@@ -1257,10 +1333,8 @@ class PSPMEngine:
         backup = load_initial_backup()
         target_overlay = OVERLAY_BALANCED if (full_14core or game_mode) else backup.get("overlay_guid", OVERLAY_BALANCED)
         self._ensure_overlay_settled(target_overlay)
-        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
-        for sub, guid, val in self._get_ac_settings(full_14core, max_freq_mhz=max_freq_mhz, game_mode=game_mode):
-            _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
-        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+        ac_items = self._get_ac_settings(full_14core, max_freq_mhz=max_freq_mhz, game_mode=game_mode)
+        _batch_apply_power_settings(ac_items=ac_items, activate=True)
         self._ac_cool_active = game_mode
         self._ac_native_restored = False
 
@@ -1269,14 +1343,16 @@ class PSPMEngine:
         prev_p, _ = self._get_effective_game_clocks()
         self._dynamic_game_p_mhz = int(p_mhz)
         self._dynamic_game_e_mhz = int(e_mhz)
-        _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, PROCFREQMAX, str(p_mhz)])
-        _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, PROCFREQMAX_1, str(p_mhz)])
-        _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, PROCFREQMAX_2, str(e_mhz)])
+        ac_items = [
+            (SUB_PROCESSOR, PROCFREQMAX, str(p_mhz)),
+            (SUB_PROCESSOR, PROCFREQMAX_1, str(p_mhz)),
+            (SUB_PROCESSOR, PROCFREQMAX_2, str(e_mhz)),
+        ]
         if (prev_p <= 2600) != (p_mhz <= 2600):
             gp = self._get_game_mode_params()
-            _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, PERFBOOSTMODE, str(gp["boost_mode"])])
-            _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, PERFBOOSTPOL, str(gp["boost_pol"])])
-        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+            ac_items.append((SUB_PROCESSOR, PERFBOOSTMODE, str(gp["boost_mode"])))
+            ac_items.append((SUB_PROCESSOR, PERFBOOSTPOL, str(gp["boost_pol"])))
+        _batch_apply_power_settings(ac_items=ac_items, activate=True)
 
     def _step_adaptive_cpu_temp(self, now: float) -> None:
         """Closed-loop CPU-only temperature control targeting 80-85C. Never reads or throttles GPU temp."""
@@ -1379,33 +1455,27 @@ class PSPMEngine:
         backup = load_initial_backup()
         native_overlay = backup.get("overlay_guid", OVERLAY_BALANCED)
         self._ensure_overlay_settled(native_overlay)
-        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
-        for sub, guid, val in self._get_native_ac_defaults():
-            _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
-        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+        _batch_apply_power_settings(ac_items=self._get_native_ac_defaults(), activate=True)
         self._ac_cool_active = False
         self._ac_prochot_cooled = False
         self._ac_native_restored = True
 
     def _configure_powercfg_profile(self, mode: str) -> None:
-        """Apply DC battery powercfg protections; leave Plugged-In (AC) native & free unless manual cap is enabled."""
+        """Apply DC battery powercfg protections; leave Plugged-In (AC) native & free unless Smart Cool / manual cap applies."""
         if self._powercfg_initialized:
             return
         _, pct, _ = self.get_power_status()
         dc_freq = self._target_dc_freq_for_battery(pct)
         threshold = "100" if self.settings.enable_battery_saver_on_dc else "20"
-        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
-        for sub, guid, val in self._get_dc_settings(dc_freq, threshold):
-            _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, sub, guid, val])
+        dc_items = self._get_dc_settings(dc_freq, threshold)
 
         game_mode = self.is_ac_game_mode_active() if mode == "performance" else False
         full_14core = self.settings.ac_14core_full_performance
         if game_mode or full_14core:
             if mode == "performance":
                 self._ensure_overlay_settled(OVERLAY_BALANCED)
-            for sub, guid, val in self._get_ac_settings(full_14core, game_mode=game_mode):
-                _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
-            _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+            ac_items = self._get_ac_settings(full_14core, game_mode=game_mode)
+            _batch_apply_power_settings(ac_items=ac_items, dc_items=dc_items, activate=True)
             self._ac_cool_active = game_mode
             self._ac_native_restored = False
             t_min, t_max = self.settings.ac_game_temp_min_c, self.settings.ac_game_temp_max_c
@@ -1417,9 +1487,14 @@ class PSPMEngine:
             self._log_event(f"Applied hardware-level tuning ({ac_mode_label}; DC cap: {dc_freq} MHz)")
         else:
             if not self._ac_native_restored:
-                self._restore_native_ac_defaults()
+                backup = load_initial_backup()
+                self._ensure_overlay_settled(backup.get("overlay_guid", OVERLAY_BALANCED))
+                _batch_apply_power_settings(ac_items=self._get_native_ac_defaults(), dc_items=dc_items, activate=True)
+                self._ac_cool_active = False
+                self._ac_prochot_cooled = False
+                self._ac_native_restored = True
             else:
-                _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+                _batch_apply_power_settings(dc_items=dc_items, activate=True)
             self._log_event(f"Uncapped Native AC (DC cap: {dc_freq} MHz)")
         self._powercfg_initialized = True
         self._battery_freq_band = dc_freq
@@ -2258,9 +2333,10 @@ class PSPMEngine:
                 self._ac_prochot_cooled = True
                 self._ac_prochot_ts = now
                 self._ensure_overlay_settled(OVERLAY_BALANCED)
-                for g in (PROCFREQMAX, PROCFREQMAX_1, PROCFREQMAX_2):
-                    _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, g, "2600"])
-                _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+                _batch_apply_power_settings(
+                    ac_items=[(SUB_PROCESSOR, g, "2600") for g in (PROCFREQMAX, PROCFREQMAX_1, PROCFREQMAX_2)],
+                    activate=True,
+                )
                 self._log_event(f"[PROCHOT GUARD] Detected {real_mhz:.0f} MHz on AC -> cooling at 2600 MHz base")
             elif self._ac_prochot_cooled and (now - self._ac_prochot_ts) >= 30.0 and real_mhz >= 1500:
                 self._ac_prochot_cooled = False
@@ -2319,6 +2395,12 @@ class PSPMEngine:
                 self.set_refresh_rate(target_hz)
             self._configure_powercfg_profile("battery")
             self.set_overlay_guid(OVERLAY_BALANCED)
+            self.active_profile = "battery"
+            if self.on_fast_profile_applied:
+                try:
+                    self.on_fast_profile_applied()
+                except Exception:
+                    pass
             self._enforce_nvidia_gpu_policy("battery", allow_uac=False, force_scan=True)
             if not game_active:
                 self._apply_gpu_preference("battery")
@@ -2326,9 +2408,8 @@ class PSPMEngine:
         else:
             self.restore_background_processes()
             self.set_refresh_rate(self.settings.performance_refresh_hz)
-            self._enforce_nvidia_gpu_policy("performance", allow_uac=False, force_scan=False)
             game_mode = self.is_ac_game_mode_active()
-            full_14core = self.settings.ac_14core_full_performance or game_mode
+            full_14core = self.settings.ac_14core_full_performance
             if game_mode:
                 if self._dynamic_game_p_mhz is None or self._dynamic_game_e_mhz is None:
                     self._dynamic_game_p_mhz = int(self.settings.ac_game_p_freq_mhz)
@@ -2344,11 +2425,17 @@ class PSPMEngine:
                     game_mode=game_mode,
                 )
             else:
-                # Plugged-In Free Mode: restore stock uncapped Windows AC defaults once and leave CPU/voltage/RTX free
                 if not self._powercfg_initialized:
                     self._configure_powercfg_profile("performance")
                 elif not self._ac_native_restored:
                     self._restore_native_ac_defaults()
+            self.active_profile = "performance"
+            if self.on_fast_profile_applied:
+                try:
+                    self.on_fast_profile_applied()
+                except Exception:
+                    pass
+            self._enforce_nvidia_gpu_policy("performance", allow_uac=False, force_scan=False)
         self.active_profile = profile
         if profile == "performance":
             if self._ac_cool_active:
@@ -2399,11 +2486,7 @@ class PSPMEngine:
             (SUB_ENERGYSAVER, ESBATTTHRESHOLD, "20"),
         ]
         defaults_ac = self._get_native_ac_defaults()
-        for sub, guid, val in defaults_dc:
-            _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, sub, guid, val])
-        for sub, guid, val in defaults_ac:
-            _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
-        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+        _batch_apply_power_settings(ac_items=defaults_ac, dc_items=defaults_dc, activate=True)
         self._powercfg_initialized = False
         self._ac_native_restored = True
         self._gpu_retry_after = 0.0

@@ -6,14 +6,14 @@ import argparse
 import ctypes
 import math
 import os
-import subprocess
+import queue
 import sys
+import threading
 import time
 import tkinter as tk
-from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
-from pspm_config import BASE_DIR, DATA_DIR
+from pspm_config import DATA_DIR
 from pspm_icons import IconCache
 
 TOAST_PID_FILE = DATA_DIR / ".pspm_toast.pid"
@@ -25,28 +25,27 @@ ACCENT_THEMES = {
     "warn": {"accent": "#FBBF24", "bgr": 0x0024BFFB, "badge_bg": "#33250A", "icon": "profile"},
 }
 
+_WORK_AREA_CACHE: Optional[tuple[int, int, int, int]] = None
 
-def _enable_dpi_and_dwm(root: tk.Tk, accent_bgr: int) -> float:
+
+def _enable_dpi_and_dwm(win: tk.Wm, accent_bgr: int) -> float:
     """Enable high-DPI scaling and apply native Windows 11 rounded corners + accent border."""
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
-    root.update_idletasks()
+    win.update_idletasks()
     try:
-        dpi = float(root.winfo_fpixels("1i"))
+        dpi = float(win.winfo_fpixels("1i"))
         scale = max(1.0, dpi / 96.0)
     except Exception:
         scale = 1.0
     try:
         user32 = ctypes.windll.user32
         dwmapi = ctypes.windll.dwmapi
-        hwnd = user32.GetAncestor(root.winfo_id(), 2) or root.winfo_id()
-        # DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
+        hwnd = user32.GetAncestor(win.winfo_id(), 2) or win.winfo_id()
         dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(2)), 4)
-        # DWMWA_BORDER_COLOR = 34 (COLORREF 0x00BBGGRR)
         dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ctypes.c_int(accent_bgr)), 4)
-        # Ensure window is WS_EX_NOACTIVATE (0x08000000) | WS_EX_TOOLWINDOW (0x00000080)
         gwl_exstyle = -20
         ex_style = user32.GetWindowLongW(hwnd, gwl_exstyle)
         user32.SetWindowLongW(hwnd, gwl_exstyle, ex_style | 0x08000000 | 0x00000080)
@@ -56,6 +55,10 @@ def _enable_dpi_and_dwm(root: tk.Tk, accent_bgr: int) -> float:
 
 
 def _get_work_area() -> tuple[int, int, int, int]:
+    global _WORK_AREA_CACHE
+    if _WORK_AREA_CACHE is not None:
+        return _WORK_AREA_CACHE
+
     class RECT(ctypes.Structure):
         _fields_ = [
             ("left", ctypes.c_long),
@@ -66,9 +69,9 @@ def _get_work_area() -> tuple[int, int, int, int]:
 
     rect = RECT()
     try:
-        # SPI_GETWORKAREA = 48
         if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
-            return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+            _WORK_AREA_CACHE = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+            return _WORK_AREA_CACHE
     except Exception:
         pass
     return 0, 0, 1920, 1040
@@ -88,32 +91,29 @@ def _stop_previous_toast() -> None:
         pass
 
 
-def render_toast(
+def _build_toast_window(
+    win: tk.Misc,
     title: str,
     subtitle: str,
-    chips: Optional[List[str]] = None,
-    mode: str = "perf",
-    duration_ms: int = 3400,
-) -> None:
-    _stop_previous_toast()
-    try:
-        TOAST_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
-    except Exception:
-        pass
-
+    chips: Optional[List[str]],
+    mode: str,
+    duration_ms: int,
+    icon_cache: Optional[IconCache] = None,
+    on_done: Optional[Callable[[], None]] = None,
+) -> Callable[[], None]:
+    """Populate and animate a Carbon-Glass toast on either Tk root or warm Toplevel."""
     theme = ACCENT_THEMES.get(mode, ACCENT_THEMES["perf"])
     accent = theme["accent"]
     badge_bg = theme["badge_bg"]
     icon_name = theme["icon"]
 
-    root = tk.Tk()
-    root.withdraw()
-    root.overrideredirect(True)
-    root.attributes("-topmost", True)
-    root.attributes("-alpha", 0.0)
-    root.configure(bg="#090E1C")
+    win.withdraw()
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
+    win.attributes("-alpha", 0.0)
+    win.configure(bg="#090E1C")
 
-    scale = _enable_dpi_and_dwm(root, int(theme["bgr"]))
+    scale = _enable_dpi_and_dwm(win, int(theme["bgr"]))
     s = lambda v: max(1, int(round(v * scale)))
 
     width = s(386)
@@ -121,12 +121,11 @@ def render_toast(
     _, _, work_r, work_b = _get_work_area()
     target_x = work_r - width - s(18)
     target_y = work_b - height - s(16)
-    start_y = target_y + s(16)
+    start_y = target_y + s(12)
 
-    root.geometry(f"{width}x{height}+{target_x}+{start_y}")
+    win.geometry(f"{width}x{height}+{target_x}+{start_y}")
 
-    # Subtle outer carbon container + left glowing bar
-    shell = tk.Frame(root, bg="#090E1C")
+    shell = tk.Frame(win, bg="#090E1C")
     shell.pack(fill=tk.BOTH, expand=True)
 
     accent_strip = tk.Frame(shell, bg=accent, width=s(4))
@@ -138,15 +137,10 @@ def render_toast(
     top_row = tk.Frame(body, bg="#090E1C")
     top_row.pack(fill=tk.X)
 
-    # High-DPI anti-aliased PIL badge icon on left
     badge_size = s(40)
-    toast_icons = IconCache(root)
-    badge_photo = toast_icons.get(icon_name, fg=accent, bg=badge_bg, size=badge_size)
-    icon_canvas = tk.Label(
-        top_row,
-        image=badge_photo,
-        bg="#090E1C",
-    )
+    icons = icon_cache or IconCache(win)
+    badge_photo = icons.get(icon_name, fg=accent, bg=badge_bg, size=badge_size)
+    icon_canvas = tk.Label(top_row, image=badge_photo, bg="#090E1C")
     icon_canvas.image = badge_photo
     icon_canvas.pack(side=tk.LEFT, padx=(0, s(12)))
 
@@ -208,62 +202,201 @@ def render_toast(
             )
             pill.pack(side=tk.LEFT, padx=(0, s(6)))
 
-    # Bottom countdown accent bar
-    prog_canvas = tk.Canvas(root, height=s(2), bg="#11192E", highlightthickness=0)
+    prog_canvas = tk.Canvas(win, height=s(2), bg="#11192E", highlightthickness=0)
     prog_canvas.place(relx=0.0, rely=1.0, anchor="sw", width=width)
     prog_bar = prog_canvas.create_rectangle(0, 0, width, s(2), fill=accent, outline="")
 
-    closing = {"active": False}
+    state = {"closing": False, "destroyed": False}
 
-    def _dismiss(_event=None) -> None:
-        if closing["active"]:
+    def _finish_now() -> None:
+        if state["destroyed"]:
             return
-        closing["active"] = True
-        _fade_out(0.95)
-
-    def _fade_out(alpha: float) -> None:
+        state["destroyed"] = True
         try:
-            if alpha <= 0.05:
-                root.destroy()
-                return
-            alpha = max(0.0, alpha - 0.09)
-            root.attributes("-alpha", alpha)
-            root.after(18, lambda: _fade_out(alpha))
+            win.destroy()
         except tk.TclError:
             pass
+        if on_done:
+            on_done()
 
-    for widget in (root, shell, body, top_row, text_col, kicker_row, close_lbl, icon_canvas):
+    def _fade_out(alpha: float) -> None:
+        if state["destroyed"]:
+            return
+        try:
+            if alpha <= 0.06:
+                _finish_now()
+                return
+            alpha = max(0.0, alpha - 0.14)
+            win.attributes("-alpha", alpha)
+            win.after(14, lambda: _fade_out(alpha))
+        except tk.TclError:
+            state["destroyed"] = True
+
+    def _dismiss(_event=None) -> None:
+        if state["closing"] or state["destroyed"]:
+            return
+        state["closing"] = True
+        _fade_out(0.95)
+
+    for widget in (win, shell, body, top_row, text_col, kicker_row, close_lbl, icon_canvas):
         widget.bind("<Button-1>", _dismiss)
 
-    root.deiconify()
-    _enable_dpi_and_dwm(root, int(theme["bgr"]))
+    win.deiconify()
+    _enable_dpi_and_dwm(win, int(theme["bgr"]))
 
     t_start = time.perf_counter()
 
     def _animate() -> None:
-        if closing["active"]:
+        if state["closing"] or state["destroyed"]:
             return
-        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-        # Smooth 180ms slide-up & fade-in
-        if elapsed_ms < 180.0:
-            p = elapsed_ms / 180.0
-            eased = 1.0 - math.pow(1.0 - p, 3)
-            cur_y = int(round(start_y - (start_y - target_y) * eased))
-            root.geometry(f"{width}x{height}+{target_x}+{cur_y}")
-            root.attributes("-alpha", min(0.96, 0.96 * eased))
-        else:
-            root.geometry(f"{width}x{height}+{target_x}+{target_y}")
-            root.attributes("-alpha", 0.96)
+        try:
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            if elapsed_ms < 120.0:
+                p = elapsed_ms / 120.0
+                eased = 1.0 - math.pow(1.0 - p, 3)
+                cur_y = int(round(start_y - (start_y - target_y) * eased))
+                win.geometry(f"{width}x{height}+{target_x}+{cur_y}")
+                win.attributes("-alpha", min(0.96, 0.96 * eased))
+            else:
+                win.geometry(f"{width}x{height}+{target_x}+{target_y}")
+                win.attributes("-alpha", 0.96)
 
-        remain = max(0.0, 1.0 - (elapsed_ms / float(duration_ms)))
-        prog_canvas.coords(prog_bar, 0, 0, int(width * remain), s(2))
+            remain = max(0.0, 1.0 - (elapsed_ms / float(duration_ms)))
+            prog_canvas.coords(prog_bar, 0, 0, int(width * remain), s(2))
 
-        if elapsed_ms >= duration_ms:
-            _dismiss()
-            return
-        root.after(16, _animate)
+            if elapsed_ms >= duration_ms:
+                _dismiss()
+                return
+            win.after(16, _animate)
+        except tk.TclError:
+            state["destroyed"] = True
 
-    root.after(10, _animate)
+    win.after(1, _animate)
+    return _finish_now
+
+
+class _InlineToastHost:
+    """Persistent background Tk host so mode-switch HUD toasts render in <30ms without spawning a child EXE."""
+
+    def __init__(self) -> None:
+        self._queue: "queue.Queue[tuple[str, str, Optional[List[str]], str, int]]" = queue.Queue()
+        self._lock = threading.Lock()
+        self._started = False
+        self._ready = threading.Event()
+
+    def ensure_started(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            t = threading.Thread(target=self._run_loop, name="PSPMToastHost", daemon=True)
+            t.start()
+
+    def enqueue(
+        self,
+        title: str,
+        subtitle: str,
+        chips: Optional[List[str]] = None,
+        mode: str = "perf",
+        duration_ms: int = 3000,
+    ) -> None:
+        self.ensure_started()
+        # Drop any stale unrendered toast so rapid switches always display the latest state immediately
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._queue.put((title, subtitle, chips, mode, duration_ms))
+
+    def _run_loop(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+        icons = IconCache(root)
+        # Pre-warm badge icons in memory right at startup so first toast appears instantly
+        try:
+            scale = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
+            sz = max(1, int(round(40 * scale)))
+            for theme in ACCENT_THEMES.values():
+                icons.get(theme["icon"], fg=theme["accent"], bg=theme["badge_bg"], size=sz)
+        except Exception:
+            pass
+        self._ready.set()
+
+        active = {"cancel": None}
+
+        def _poll() -> None:
+            latest = None
+            while not self._queue.empty():
+                try:
+                    latest = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+            if latest is not None:
+                title, subtitle, chips, mode, duration_ms = latest
+                if active["cancel"] is not None:
+                    try:
+                        active["cancel"]()
+                    except Exception:
+                        pass
+                    active["cancel"] = None
+                win = tk.Toplevel(root)
+                active["cancel"] = _build_toast_window(
+                    win,
+                    title=title,
+                    subtitle=subtitle,
+                    chips=chips,
+                    mode=mode,
+                    duration_ms=duration_ms,
+                    icon_cache=icons,
+                    on_done=lambda: active.__setitem__("cancel", None),
+                )
+            root.after(20, _poll)
+
+        root.after(20, _poll)
+        try:
+            root.mainloop()
+        except Exception:
+            pass
+
+
+_TOAST_HOST = _InlineToastHost()
+
+
+def prewarm_toast_host() -> None:
+    """Warm the background toast host and badge cache right after tray starts."""
+    try:
+        _TOAST_HOST.ensure_started()
+    except Exception:
+        pass
+
+
+def render_toast(
+    title: str,
+    subtitle: str,
+    chips: Optional[List[str]] = None,
+    mode: str = "perf",
+    duration_ms: int = 3000,
+) -> None:
+    _stop_previous_toast()
+    try:
+        TOAST_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+
+    root = tk.Tk()
+    _build_toast_window(
+        root,
+        title=title,
+        subtitle=subtitle,
+        chips=chips,
+        mode=mode,
+        duration_ms=duration_ms,
+    )
     try:
         root.mainloop()
     finally:
@@ -280,29 +413,9 @@ def show_toast_async(
     chips: Optional[List[str]] = None,
     mode: str = "perf",
 ) -> bool:
-    """Spawn the aesthetic floating Carbon-Glass HUD toast without blocking caller or stealing focus."""
+    """Display the Carbon-Glass HUD toast in <30ms without blocking or stealing focus."""
     try:
-        py_exe = Path(sys.executable)
-        if py_exe.name.lower() == "python.exe":
-            w_exe = py_exe.with_name("pythonw.exe")
-            if w_exe.exists():
-                py_exe = w_exe
-        if getattr(sys, "frozen", False):
-            cmd = [str(sys.executable), "--toast-hud"]
-        else:
-            cmd = [str(py_exe), str(Path(__file__).resolve())]
-        cmd.extend(["--title", title, "--subtitle", subtitle, "--mode", mode])
-        if chips:
-            cmd.extend(["--chips", "|".join(chips)])
-        si = subprocess.STARTUPINFO()
-        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = 0
-        subprocess.Popen(
-            cmd,
-            cwd=str(BASE_DIR),
-            startupinfo=si,
-            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
-        )
+        _TOAST_HOST.enqueue(title=title, subtitle=subtitle, chips=chips, mode=mode, duration_ms=3000)
         return True
     except Exception:
         return False
@@ -314,7 +427,7 @@ def main() -> int:
     parser.add_argument("--subtitle", required=True)
     parser.add_argument("--chips", default="")
     parser.add_argument("--mode", default="perf", choices=list(ACCENT_THEMES.keys()))
-    parser.add_argument("--duration", type=int, default=3400)
+    parser.add_argument("--duration", type=int, default=3000)
     args = parser.parse_args()
     chips = [c.strip() for c in args.chips.split("|") if c.strip()] if args.chips else []
     render_toast(

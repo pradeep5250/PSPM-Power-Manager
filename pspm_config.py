@@ -289,8 +289,9 @@ class PSPMSettings:
     browsers_on_nvidia_gpu: bool = False
     auto_boost_apps: bool = True
     show_notifications: bool = True
-    debounce_seconds: float = 1.5
-    poll_interval_seconds: float = 5.0
+    debounce_seconds: float = 0.35
+    poll_interval_seconds: float = 1.5
+    ac_fast_engine_v4: bool = True
     throttle_candidates: List[str] = field(
         default_factory=lambda: list(DEFAULT_THROTTLE_CANDIDATES)
     )
@@ -319,6 +320,10 @@ class PSPMSettings:
                     obj.ac_game_max_pct = 100
                     obj.ac_native_passthrough = True
                     obj.ac_smart_cool_v3 = True
+                if not data.get("ac_fast_engine_v4", False):
+                    obj.debounce_seconds = 0.35
+                    obj.poll_interval_seconds = 1.5
+                    obj.ac_fast_engine_v4 = True
                 obj.ac_temp_control = normalize_temp_control(obj.ac_temp_control)
                 obj.nvidia_gpu_mode = normalize_nvidia_gpu_mode(obj.nvidia_gpu_mode)
                 obj.ac_game_temp_min_c = max(70, min(90, int(obj.ac_game_temp_min_c)))

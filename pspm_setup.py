@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import threading
 import tkinter as tk
+import zipfile
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
@@ -87,13 +88,15 @@ def install_application(
     if not payload_dir.exists():
         payload_dir = bundle
 
+    src_zip = payload_dir / "PSPM2_payload.zip"
     src_app = payload_dir / "PSPM2.exe"
+    src_internal = payload_dir / "_internal"
     src_uninst = payload_dir / "PSPM2_Uninstall.exe"
     src_icon = payload_dir / "pspm_app.ico"
     src_settings = payload_dir / "pspm_settings.json"
 
-    if not src_app.exists():
-        raise FileNotFoundError(f"Bundled application payload missing: {src_app}")
+    if not src_zip.exists() and not src_app.exists():
+        raise FileNotFoundError(f"Bundled application payload missing: {src_zip}")
 
     _report(10, "Stopping any running PSPM 2.0 instances...")
     stop_running_pspm_processes(exclude_self=True)
@@ -102,12 +105,44 @@ def install_application(
     install_dir.mkdir(parents=True, exist_ok=True)
 
     dst_app = install_dir / "PSPM2.exe"
+    dst_internal = install_dir / "_internal"
     dst_uninst = install_dir / "PSPM2_Uninstall.exe"
     dst_icon = install_dir / "pspm_app.ico"
     dst_settings = install_dir / "pspm_settings.json"
 
-    _report(45, "Installing PSPM2.exe...")
-    shutil.copy2(src_app, dst_app)
+    _report(45, "Installing PSPM2.exe (fast direct-launch runtime)...")
+    if src_zip.exists():
+        if dst_internal.exists():
+            shutil.rmtree(dst_internal, ignore_errors=True)
+        if dst_app.exists():
+            try:
+                dst_app.unlink()
+            except Exception:
+                pass
+        root_resolved = install_dir.resolve()
+        with zipfile.ZipFile(src_zip, "r") as zf:
+            members = [m for m in zf.infolist() if not (m.filename == "pspm_settings.json" and dst_settings.exists())]
+            total = max(1, len(members))
+            for idx, member in enumerate(members, 1):
+                target = (install_dir / member.filename).resolve()
+                try:
+                    target.relative_to(root_resolved)
+                except ValueError as exc:
+                    raise ValueError(f"Unsafe zip entry path: {member.filename}") from exc
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member, "r") as src_f, open(target, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                if idx % 25 == 0 or idx == total:
+                    _report(45 + int(15 * (idx / total)), "Unpacking PSPM 2.0 runtime...")
+    else:
+        shutil.copy2(src_app, dst_app)
+        if src_internal.exists():
+            if dst_internal.exists():
+                shutil.rmtree(dst_internal, ignore_errors=True)
+            shutil.copytree(src_internal, dst_internal)
 
     _report(60, "Installing PSPM2_Uninstall.exe and application icon...")
     if src_uninst.exists():

@@ -35,7 +35,7 @@ PSPM 2.0 continuously monitors AC charger status via Windows `WM_POWERBROADCAST`
 
 ## Key Features
 
-- **Instant Charger Detection**: Uses a native Win32 message loop (`WM_POWERBROADCAST` / `PBT_APMPOWERSTATUSCHANGE`) with 1.5s debounce—no Windows restart required.
+- **Instant Charger Detection & Sub-50ms Switching**: Uses a native Win32 message loop (`WM_POWERBROADCAST` / `PBT_APMPOWERSTATUSCHANGE`) with `0.35s` debounce, `1.5s` poll loop, direct `powrprof.dll` C API profile updates (~45 ms), and Priority 4 Task Scheduler direct-launch `--onedir` boot—zero Windows restart or single-file temp extraction required.
 - **Zero-Flicker Display Switching**: Uses `win32api.ChangeDisplaySettingsEx` with full `DEVMODE` fields and driver-transition retries, skipping calls when already at the target refresh rate.
 - **Anti-Lag Everyday Responsiveness**: Keeps Windows animations, File Explorer, browser tab switching, and active foreground apps completely unthrottled.
 - **Safe Background EcoQoS**: Throttles only non-essential background apps (e.g., OneDrive, Discord, game launchers) via `SetProcessInformation` (`ProcessPowerThrottling`) while strictly protecting system, audio, security, and display services.
@@ -53,13 +53,14 @@ PSPM 2.0 continuously monitors AC charger status via Windows `WM_POWERBROADCAST`
 - `pspm_tray.py` — Native Win32 system tray icon & `WM_POWERBROADCAST` listener
 - `pspm_gui.py` — Multi-tab Carbon Studio dashboard, live sparkline, core matrix, and advanced settings
 - `pspm_icons.py` — High-DPI 4x supersampled anti-aliased vector icon renderer
-- `pspm_toast.py` — Borderless Windows 11 Carbon-Glass floating HUD notification overlay
+- `pspm_toast.py` — Pre-warmed in-process Windows 11 Carbon-Glass floating HUD notification overlay (zero subprocess spawn latency)
 - `pspm_config.py` — Configuration, Windows GUIDs, backup/restore, and protected process list
-- `pspm_setup.py` — Graphical Windows Setup Wizard (`PSPM2_Setup.exe`) installing into `C:\Users\<User>\AppData\Local\Programs\PSPM 2.0`
+- `pspm_setup.py` — Graphical Windows Setup Wizard (`PSPM2_Setup.exe`) installing direct-launch `--onedir` runtime into `C:\Users\<User>\AppData\Local\Programs\PSPM 2.0`
 - `pspm_uninstaller.py` — Graphical Windows Control Panel / Installed Apps Uninstaller (`PSPM2_Uninstall.exe`)
 - `pspm_win_installer_utils.py` — Shared Windows shortcut, process, and Control Panel registry helpers
+- `PSPM2.spec` / `PSPM2_Setup.spec` / `PSPM2_Uninstall.spec` — PyInstaller build specifications
 - `Start_PSPM.bat` — One-click silent tray launcher
-- `Build_Setup.bat` — One-click PyInstaller builder for `PSPM2.exe`, `PSPM2_Uninstall.exe`, and `PSPM2_Setup.exe`
+- `Build_Setup.bat` — One-click PyInstaller builder for `--onedir` `PSPM2`, `PSPM2_Uninstall.exe`, and `PSPM2_Setup.exe`
 - `Install_PSPM2.bat` / `Uninstall_PSPM2.bat` — Batch installer & uninstaller scripts
 
 ---

@@ -84,7 +84,7 @@ def _ensure_tray_running_in_background() -> None:
             )
             if r.returncode == 0:
                 for _ in range(15):
-                    time.sleep(0.15)
+                    time.sleep(0.06)
                     if _is_tray_running():
                         return
     except Exception:
@@ -222,7 +222,7 @@ def _build_task_xml(exe_cmd: str, args: str, work_dir: str, elevated: bool) -> s
         "    <Enabled>true</Enabled>\r\n"
         "    <Hidden>false</Hidden>\r\n"
         "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
-        "    <Priority>7</Priority>\r\n"
+        "    <Priority>4</Priority>\r\n"
         "  </Settings>\r\n"
         "  <Actions Context=\"Author\">\r\n"
         "    <Exec>\r\n"
@@ -269,7 +269,7 @@ def set_startup_enabled(enable: bool, elevated: bool = False) -> Tuple[bool, str
                 return True, f"Elevated Auto-start enabled via Task Scheduler ({TASK_NAME}, runs on AC & Battery)."
 
             vbs_content = (
-                "WScript.Sleep 3000\n"
+                "WScript.Sleep 500\n"
                 'Set WshShell = CreateObject("WScript.Shell")\n'
                 f'WshShell.Run {cmd_line}, 0, False\n'
             )
@@ -444,17 +444,17 @@ def main() -> int:
         return 0
 
     if args.test_notify:
-        from pspm_toast import show_toast_async
+        from pspm_toast import render_toast
 
         snap = engine.get_snapshot()
         mode = "battery" if snap.active_profile == "battery" else ("cool" if snap.ac_cool_active else "perf")
-        ok = show_toast_async(
+        render_toast(
             "PSPM 2.0 HUD Alert",
             f"{snap.active_profile.title()} Mode • {snap.cores_summary}",
             chips=[f"{snap.refresh_hz}Hz", snap.ac_temp_status_str],
             mode=mode,
         )
-        print("Aesthetic HUD toast triggered:" , ok)
+        print("Aesthetic HUD toast triggered:", True)
         return 0
 
     if args.once:
