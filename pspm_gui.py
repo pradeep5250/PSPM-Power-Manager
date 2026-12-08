@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 import tkinter as tk
 from collections import deque
 from tkinter import filedialog, messagebox
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 from pspm_config import APP_TITLE, BASE_DIR, BUNDLE_DIR
-from pspm_engine import PSPMEngine
+from pspm_engine import (
+    PSPMEngine,
+    is_admin,
+    is_tray_elevated_running,
+    notify_running_tray_sync,
+    run_elevated_self,
+)
 from pspm_icons import IconCache
 from pspm_toast import show_toast_async
 
@@ -86,6 +93,7 @@ class PSPMDashboard:
         self.vars: Dict[str, tk.StringVar] = {}
         self.temp_btns: Dict[str, tk.Button] = {}
         self.temp_btns_tuning: Dict[str, tk.Button] = {}
+        self.gpu_mode_btns: Dict[str, tk.Button] = {}
         self.mode_btns: Dict[str, tk.Button] = {}
         self._nav_btns: Dict[str, Tuple[tk.Frame, tk.Button, tk.Frame]] = {}
         self._pages: Dict[str, tk.Frame] = {}
@@ -275,6 +283,7 @@ class PSPMDashboard:
 
         self.temp_btns.clear()
         self.temp_btns_tuning.clear()
+        self.gpu_mode_btns.clear()
         self.mode_btns.clear()
         self._nav_btns.clear()
         self._pages.clear()
@@ -305,6 +314,7 @@ class PSPMDashboard:
             "app_sub": tk.StringVar(value="--"),
             "gpu": tk.StringVar(value="--"),
             "gpu_sub": tk.StringVar(value="--"),
+            "gpu_ctrl_status": tk.StringVar(value="--"),
             "policy": tk.StringVar(value="--"),
             "chart_info": tk.StringVar(value="Live History"),
             "matrix_hdr": tk.StringVar(value="14 Cores (6 P-Cores + 8 E-Cores) • 20 Threads"),
@@ -485,7 +495,7 @@ class PSPMDashboard:
 
         cpu_ctrl = tk.Frame(c_cpu, bg=BG_CARD)
         cpu_ctrl.pack(anchor="w", pady=(1, 0))
-        for key, lbl in (("auto", "Auto (Games)"), ("game", "Game 80–85°C"), ("uncapped", "Uncapped")):
+        for key, lbl in (("auto", "Smart Cool (Games)"), ("game", "Always Cool Cap"), ("uncapped", "Uncapped Max")):
             btn = self._make_btn(
                 cpu_ctrl, lbl, BTN_NEUTRAL, BTN_NEUTRAL_HOVER,
                 command=lambda k=key: self._set_temp_control(k),
@@ -519,6 +529,25 @@ class PSPMDashboard:
         self._add_meter(c_gpu, "gpu", ACCENT_EMERALD)
         tk.Label(c_gpu, textvariable=self.vars["refresh"], bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 8, "bold"), anchor="w").pack(fill=tk.X, pady=(7, 2))
         tk.Label(c_gpu, textvariable=self.vars["profile"], bg=BG_CARD, fg=ACCENT_CYAN, font=("Segoe UI", 8, "bold"), anchor="w").pack(fill=tk.X)
+
+        gpu_meta = tk.Frame(c_gpu, bg=BG_CARD)
+        gpu_meta.pack(fill=tk.X, pady=(6, 4))
+        tk.Label(gpu_meta, textvariable=self.vars["gpu_ctrl_status"], bg=BG_CARD, fg=ACCENT_EMERALD, font=("Segoe UI", 8, "bold"), anchor="w").pack(side=tk.LEFT)
+        self.gpu_admin_btn = self._make_btn(
+            gpu_meta, "Grant Admin Auto-Off", "#0F2942", "#1E3A5F",
+            command=self._enable_silent_gpu_admin, padx=7, pady=2, font=("Segoe UI", 7, "bold"), border_color=ACCENT_CYAN,
+        )
+
+        gpu_ctrl = tk.Frame(c_gpu, bg=BG_CARD)
+        gpu_ctrl.pack(anchor="w", pady=(1, 0))
+        for key, lbl in (("auto", "Auto (Bat OFF)"), ("on", "GPU ON"), ("off", "GPU OFF")):
+            btn = self._make_btn(
+                gpu_ctrl, lbl, BTN_NEUTRAL, BTN_NEUTRAL_HOVER,
+                command=lambda k=key: self._set_gpu_mode(k),
+                padx=9, pady=3, font=("Segoe UI", 8, "bold"),
+            )
+            btn.pack(side=tk.LEFT, padx=(0, 5))
+            self.gpu_mode_btns[key] = btn
 
         # Tier 2: Three Balanced Single-Glance Cards (Power | RAM | Game Boost)
         stat_grid = tk.Frame(page, bg=BG_CANVAS)
@@ -582,7 +611,7 @@ class PSPMDashboard:
         t_row = tk.Frame(c_ac, bg=BG_CARD)
         t_row.pack(fill=tk.X, pady=(4, 4))
         tk.Label(t_row, text="CPU Thermal Mode:", bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 8))
-        for key, lbl in (("auto", "Auto (80–85°C Games)"), ("game", "Game 80–85°C Lock"), ("uncapped", "Uncapped Max")):
+        for key, lbl in (("auto", "Smart Cool (Games Only)"), ("game", "Always 80–85°C Cap"), ("uncapped", "Uncapped Max")):
             btn = self._make_btn(
                 t_row, lbl, BTN_NEUTRAL, BTN_NEUTRAL_HOVER,
                 command=lambda k=key: self._set_temp_control(k),
@@ -900,7 +929,14 @@ class PSPMDashboard:
         if reinit_powercfg:
             self.engine._powercfg_initialized = False
         self.engine.save_settings()
-        self.engine.evaluate_and_apply(force=True)
+        tray_handled = (not is_admin()) and is_tray_elevated_running() and notify_running_tray_sync()
+        if tray_handled:
+            time.sleep(0.25)
+            self.engine.reload_settings_if_changed()
+            self.engine.active_profile = self.engine.resolve_target_profile()
+        else:
+            notify_running_tray_sync()
+            self.engine.evaluate_and_apply(force=True)
         if self.on_mode_change:
             self.on_mode_change(self.engine.settings.mode_policy)
         self._update_once()
@@ -912,6 +948,26 @@ class PSPMDashboard:
     def _set_temp_control(self, temp_mode: str) -> None:
         self.engine.settings.ac_temp_control = temp_mode
         self._save_and_apply()
+
+    def _set_gpu_mode(self, gpu_mode: str) -> None:
+        ok, msg = self.engine.apply_nvidia_gpu_mode(gpu_mode, allow_uac=True)
+        if self.on_mode_change:
+            self.on_mode_change(self.engine.settings.mode_policy)
+        self._update_once()
+        if not ok:
+            messagebox.showwarning("PSPM 2.0 — NVIDIA GPU", msg)
+
+    def _enable_silent_gpu_admin(self) -> None:
+        launched, rc = run_elevated_self("--authorize-admin-tray", wait_ms=15000)
+        if launched and rc == 0:
+            self.engine.evaluate_and_apply(force=True)
+            self._update_once()
+            messagebox.showinfo(
+                "PSPM 2.0",
+                "Silent Auto-Off enabled!\nPSPM 2.0 Tray now runs with Administrator approval to automatically turn NVIDIA GPU OFF on Battery and ON on AC.",
+            )
+        elif not launched:
+            messagebox.showwarning("PSPM 2.0", "Administrator approval (UAC) was cancelled.")
 
     def _apply_custom_tuning(self) -> None:
         self.engine.settings.ac_game_p_freq_mhz = int(self.var_p_mhz.get())
@@ -1114,7 +1170,7 @@ class PSPMDashboard:
                 mode="perf",
             )
 
-    def _refresh_button_states(self, active_temp: str, active_policy: str) -> None:
+    def _refresh_button_states(self, active_temp: str, active_policy: str, active_gpu: str = "auto") -> None:
         t_pal = {"auto": ("#1D4ED8", "#2563EB"), "game": (ACCENT_EMERALD_HOVER, ACCENT_EMERALD), "uncapped": (ACCENT_AMBER, ACCENT_AMBER_HOVER)}
         for btn_map in (self.temp_btns, self.temp_btns_tuning):
             for key, btn in btn_map.items():
@@ -1124,6 +1180,11 @@ class PSPMDashboard:
         m_pal = {"auto": ("#1D4ED8", "#2563EB"), "battery": (ACCENT_EMERALD_HOVER, ACCENT_EMERALD), "performance": (ACCENT_AMBER, ACCENT_AMBER_HOVER)}
         for key, btn in self.mode_btns.items():
             bg, hov = m_pal[key] if key == active_policy else (BTN_NEUTRAL, BTN_NEUTRAL_HOVER)
+            self._set_btn_theme(btn, bg, hov)
+
+        g_pal = {"auto": ("#1D4ED8", "#2563EB"), "on": (ACCENT_EMERALD_HOVER, ACCENT_EMERALD), "off": ("#991B1B", "#B91C1C")}
+        for key, btn in self.gpu_mode_btns.items():
+            bg, hov = g_pal[key] if key == active_gpu else (BTN_NEUTRAL, BTN_NEUTRAL_HOVER)
             self._set_btn_theme(btn, bg, hov)
 
     # ------------------------------------------------------------------
@@ -1136,10 +1197,10 @@ class PSPMDashboard:
             self.vars["hero_badge"].set(f"⚡ BATTERY ECO  •  {snap.refresh_hz}Hz")
             self.hero_pill.config(bg="#0A2E22", fg="#34D399", highlightbackground="#34D399")
         elif snap.ac_cool_active:
-            self.vars["hero_badge"].set(f"◆ {snap.game_temp_min_c}–{snap.game_temp_max_c}°C GAME MODE  •  {snap.refresh_hz}Hz")
+            self.vars["hero_badge"].set(f"◆ {snap.game_temp_min_c}–{snap.game_temp_max_c}°C SMART COOL  •  {snap.refresh_hz}Hz")
             self.hero_pill.config(bg="#0B2E2B", fg="#2DD4BF", highlightbackground="#2DD4BF")
         else:
-            self.vars["hero_badge"].set(f"● 14-CORE MAX  •  {snap.refresh_hz}Hz")
+            self.vars["hero_badge"].set(f"● PLUGGED-IN NATIVE  •  {snap.refresh_hz}Hz")
             self.hero_pill.config(bg="#0F2942", fg=ACCENT_CYAN, highlightbackground=ACCENT_CYAN)
 
         self.vars["side_src"].set(f"{'AC' if snap.ac_connected else 'BAT'} ({snap.battery_percent}%) • {snap.refresh_hz}Hz")
@@ -1199,9 +1260,11 @@ class PSPMDashboard:
         self.vars["dc_cap"].set(active_app)
         t_rng = f"{snap.game_temp_min_c}–{snap.game_temp_max_c}°C"
         self.vars["app_sub"].set(
-            f"{t_rng} CPU Game + 120Hz" if snap.active_game_name else (
-                "120Hz Boost Active" if snap.boost_app_name else (
-                    f"{t_rng} Game Locked" if snap.ac_cool_active else (f"Auto-120Hz & {t_rng} Ready" if snap.ac_connected else f"DC Cap: {snap.dc_freq_cap_mhz} MHz")
+            "Game Protected on Battery • Hz & RTX Held" if (snap.active_game_name and not snap.ac_connected) else (
+                (f"{t_rng} Smart CPU Cool + RTX Free" if snap.ac_cool_active else "AC Uncapped (RTX Free)") if snap.active_game_name else (
+                    "120Hz Boost Active" if snap.boost_app_name else (
+                        f"{t_rng} Cool Active" if snap.ac_cool_active else (f"Smart Cool Ready in Games • 120Hz" if snap.ac_connected else f"DC Cap: {snap.dc_freq_cap_mhz} MHz")
+                    )
                 )
             )
         )
@@ -1221,7 +1284,23 @@ class PSPMDashboard:
                     break
                 except ValueError:
                     pass
-        if snap.gpu_temp_c is not None:
+        has_pnp_err = snap.nvidia_gpu_present and (snap.nvidia_gpu_problem_code not in (0, 22))
+        if snap.nvidia_gpu_present and snap.nvidia_gpu_problem_code == 22 and not snap.nvidia_gpu_enabled:
+            self.vars["gpu"].set("Intel UHD Only  •  RTX 3050 OFF")
+            self.vars["gpu_sub"].set("NVIDIA GPU completely turned OFF (0W Battery Eco)")
+            self.vars["gpu_temp_badge"].set("GPU OFF")
+            self.gpu_temp_pill.config(fg=ACCENT_TEAL, bg="#0B2E2B", highlightbackground=ACCENT_TEAL)
+        elif has_pnp_err:
+            self.vars["gpu"].set(f"Intel UHD + RTX 3050 (Error {snap.nvidia_gpu_problem_code})")
+            self.vars["gpu_sub"].set("Driver recovering — click GPU ON (or restart Windows if it persists)")
+            self.vars["gpu_temp_badge"].set(f"ERR {snap.nvidia_gpu_problem_code}")
+            self.gpu_temp_pill.config(fg="#FBBF24", bg="#33250A", highlightbackground="#FBBF24")
+        elif snap.nvidia_gpu_present and not snap.nvidia_gpu_enabled:
+            self.vars["gpu"].set("Intel UHD Only  •  RTX 3050 OFF")
+            self.vars["gpu_sub"].set("NVIDIA GPU completely turned OFF (0W Battery Eco)")
+            self.vars["gpu_temp_badge"].set("GPU OFF")
+            self.gpu_temp_pill.config(fg=ACCENT_TEAL, bg="#0B2E2B", highlightbackground=ACCENT_TEAL)
+        elif snap.gpu_temp_c is not None:
             self.vars["gpu"].set(f"NVIDIA RTX 3050  •  {gpu_pct:.0f}% Load")
             g_rest = snap.gpu_summary.split("|", 1)[-1].strip() if "|" in snap.gpu_summary else snap.gpu_summary
             self.vars["gpu_sub"].set(f"{g_rest}  •  Uncontrolled (Monitor Only)")
@@ -1236,6 +1315,32 @@ class PSPMDashboard:
             self.vars["gpu_temp_badge"].set("D3 Eco")
             self.gpu_temp_pill.config(fg=ACCENT_EMERALD, bg="#0A2E22", highlightbackground=ACCENT_EMERALD)
         self._update_meter("gpu", gpu_pct, ACCENT_AMBER if gpu_pct >= 80 else ACCENT_EMERALD)
+
+        if not snap.nvidia_gpu_present:
+            self.vars["gpu_ctrl_status"].set("NVIDIA GPU: Not Detected")
+        elif has_pnp_err:
+            self.vars["gpu_ctrl_status"].set(f"RTX 3050 Error {snap.nvidia_gpu_problem_code} (Click GPU ON)")
+        elif snap.nvidia_gpu_mode == "off":
+            self.vars["gpu_ctrl_status"].set("RTX 3050 OFF (Manual Lock)" if not snap.nvidia_gpu_enabled else "RTX 3050: Pending OFF (Needs Admin)")
+        elif snap.nvidia_gpu_mode == "on":
+            self.vars["gpu_ctrl_status"].set("RTX 3050 ON (Manual Override)")
+        else:
+            if not snap.nvidia_gpu_enabled:
+                self.vars["gpu_ctrl_status"].set("RTX 3050 OFF (Battery Auto-Off)")
+            elif not snap.ac_connected or snap.active_profile == "battery":
+                if snap.gpu_protected_app:
+                    self.vars["gpu_ctrl_status"].set(f"RTX 3050 Held ON (Game Protected: {snap.gpu_protected_app})")
+                else:
+                    self.vars["gpu_ctrl_status"].set("Auto-Off Waiting for Admin" if not snap.is_admin else "RTX 3050 Turning OFF...")
+            else:
+                self.vars["gpu_ctrl_status"].set("RTX 3050 Auto (Turns OFF on Battery)")
+
+        if hasattr(self, "gpu_admin_btn"):
+            if not snap.is_admin and snap.nvidia_gpu_present:
+                if not self.gpu_admin_btn.winfo_ismapped():
+                    self.gpu_admin_btn.pack(side=tk.RIGHT)
+            elif self.gpu_admin_btn.winfo_ismapped():
+                self.gpu_admin_btn.pack_forget()
 
         self._cpu_history.append(snap.cpu_percent)
         self._clk_history.append(snap.cpu_freq_mhz)
@@ -1265,7 +1370,7 @@ class PSPMDashboard:
             f"Running Game ({snap.game_temp_min_c}–{snap.game_temp_max_c}°C CPU-Only): {snap.active_game_name or 'None'}   |   120Hz Boost App: {snap.boost_app_name or 'None'}"
         )
 
-        self._refresh_button_states(snap.ac_temp_control, snap.mode_policy)
+        self._refresh_button_states(snap.ac_temp_control, snap.mode_policy, snap.nvidia_gpu_mode)
 
         if hasattr(self, "log_box"):
             self.log_box.config(state=tk.NORMAL)

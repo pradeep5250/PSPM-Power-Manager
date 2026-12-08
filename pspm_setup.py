@@ -31,6 +31,7 @@ from pspm_win_installer_utils import (
     get_start_menu_programs_dir,
     read_installed_location,
     register_uninstall_entry,
+    run_elevated_file,
     stop_running_pspm_processes,
 )
 
@@ -56,7 +57,8 @@ You are granted a free personal and commercial license to install and use {APP_S
 
 2. What {APP_SHORT_NAME} Does
 - Automatically switches display refresh rate (60Hz on Battery / 120Hz on AC) and Windows power profiles without restarting.
-- Unparks all CPU cores on AC power and manages CPU-only Game Mode (80–85°C target) while leaving your dedicated GPU clocks and temperature untouched.
+- Automatically manages Smart CPU-only Cooling (4100/3100 MHz ceiling in active games) while leaving NVIDIA RTX 3050 clocks/voltage/power and Dynamic Boost completely free for full FPS.
+- Automatically manages Battery Mode (60Hz eco + RTX 3050 Battery Auto-Off) while holding GPU ON & display Hz unchanged during active games so sudden power cuts never crash your game.
 - Backs up your initial power and display settings on first run so you can revert anytime via Restore Defaults or Control Panel Uninstall.
 
 3. Safety Guarantee
@@ -73,6 +75,7 @@ def install_application(
     create_desktop: bool = True,
     create_start_menu: bool = True,
     enable_autostart: bool = True,
+    enable_gpu_admin: bool = True,
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> None:
     def _report(pct: int, msg: str) -> None:
@@ -160,7 +163,18 @@ def install_application(
         icon_path=dst_icon,
     )
 
-    if enable_autostart:
+    if enable_gpu_admin:
+        _report(94, "Requesting 1-time Admin approval for silent NVIDIA GPU Auto-Off...")
+        if not run_elevated_file(dst_app, "--authorize-admin-tray --no-relaunch"):
+            _report(96, "Admin approval skipped; enabling standard user auto-start...")
+            if enable_autostart:
+                subprocess.run(
+                    [str(dst_app), "--install-startup"],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+    elif enable_autostart:
         _report(95, "Enabling Windows login auto-start...")
         subprocess.run(
             [str(dst_app), "--install-startup"],
@@ -175,11 +189,29 @@ def install_application(
 def launch_installed_app(install_dir: Path) -> None:
     exe_path = install_dir / "PSPM2.exe"
     if exe_path.exists():
-        subprocess.Popen(
-            [str(exe_path)],
-            cwd=str(install_dir),
-            creationflags=subprocess.DETACHED_PROCESS,
+        # If elevated Task Scheduler tray exists, start elevated tray first so GPU Auto-Off works immediately
+        q = subprocess.run(
+            ["schtasks", "/Query", "/TN", "PSPM2_AutoStart"],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        if q.returncode == 0:
+            subprocess.run(
+                ["schtasks", "/Run", "/TN", "PSPM2_AutoStart"],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            subprocess.Popen(
+                [str(exe_path), "--gui"],
+                cwd=str(install_dir),
+                creationflags=subprocess.DETACHED_PROCESS,
+            )
+        else:
+            subprocess.Popen(
+                [str(exe_path)],
+                cwd=str(install_dir),
+                creationflags=subprocess.DETACHED_PROCESS,
+            )
 
 
 class SetupWizardApp:
@@ -213,6 +245,7 @@ class SetupWizardApp:
         self.desktop_var = tk.BooleanVar(value=True)
         self.startmenu_var = tk.BooleanVar(value=True)
         self.autostart_var = tk.BooleanVar(value=True)
+        self.gpu_admin_var = tk.BooleanVar(value=True)
         self.launch_var = tk.BooleanVar(value=True)
         self.space_var = tk.StringVar(value="")
         self.prog_status_var = tk.StringVar(value="Preparing installation...")
@@ -310,6 +343,7 @@ class SetupWizardApp:
                 f"This wizard will install {APP_DISPLAY_NAME} onto your Windows PC.\n\n"
                 "Included features:\n"
                 "  • Automatic Battery (60Hz) & AC Performance (120Hz) switching\n"
+                "  • Automatic NVIDIA GPU turn-OFF on Battery (with ON / OFF / Auto modes)\n"
                 "  • 80–85°C CPU-only Game Mode (lag-free gaming; RTX 3050 GPU untouched)\n"
                 "  • 14-Core unparking & Dell EC PROCHOT voltage guard\n"
                 "  • Desktop icon, Windows Start Menu app entry & Control Panel uninstaller\n\n"
@@ -428,6 +462,7 @@ class SetupWizardApp:
             (self.desktop_var, "Create a Desktop shortcut (App icon on Desktop)"),
             (self.startmenu_var, "Create Windows Start Menu shortcuts (Windows Apps list)"),
             (self.autostart_var, "Automatically start PSPM 2.0 in System Tray on Windows login"),
+            (self.gpu_admin_var, "Auto-turn OFF NVIDIA GPU on Battery (1-time Admin approval)"),
         ):
             tk.Checkbutton(
                 card,
@@ -633,6 +668,7 @@ class SetupWizardApp:
                     create_desktop=bool(self.desktop_var.get()),
                     create_start_menu=bool(self.startmenu_var.get()),
                     enable_autostart=bool(self.autostart_var.get()),
+                    enable_gpu_admin=bool(self.gpu_admin_var.get()),
                     progress_cb=_cb,
                 )
 
@@ -672,6 +708,7 @@ def main() -> int:
     parser.add_argument("--no-desktop", action="store_true", help="Skip desktop shortcut")
     parser.add_argument("--no-startmenu", action="store_true", help="Skip start menu shortcut")
     parser.add_argument("--no-autostart", action="store_true", help="Skip Windows login auto-start")
+    parser.add_argument("--gpu-admin", action="store_true", help="Request Admin approval for silent GPU Auto-Off during silent install")
     parser.add_argument("--launch", action="store_true", help="Launch app after silent install")
     args = parser.parse_args()
 
@@ -682,6 +719,7 @@ def main() -> int:
             create_desktop=not args.no_desktop,
             create_start_menu=not args.no_startmenu,
             enable_autostart=not args.no_autostart,
+            enable_gpu_admin=bool(args.gpu_admin),
         )
         if args.launch:
             launch_installed_app(target)

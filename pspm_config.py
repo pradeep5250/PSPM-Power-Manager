@@ -57,6 +57,9 @@ SCHEME_BALANCED = "381b4222-f694-41f0-9685-ff5bb260df2e"
 
 # Critical Windows / system / UI processes that must NEVER be throttled
 PROTECTED_PROCESSES: Set[str] = {
+    "pspm2.exe",
+    "pspm2_setup.exe",
+    "pspm2_uninstall.exe",
     "system",
     "idle",
     "registry",
@@ -176,6 +179,9 @@ DEFAULT_GAME_LIST: List[str] = [
 
 # Apps/utilities that must never trigger Game 80-85C mode even when using RTX 3050
 NON_GAME_GPU_APPS: Set[str] = {
+    "pspm2.exe",
+    "pspm2_setup.exe",
+    "pspm2_uninstall.exe",
     "capcut.exe",
     "blender.exe",
     "obs64.exe",
@@ -194,23 +200,66 @@ NON_GAME_GPU_APPS: Set[str] = {
     "dwm.exe",
     "explorer.exe",
     "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "applicationframehost.exe",
     "searchhost.exe",
     "textinputhost.exe",
     "taskmgr.exe",
+    "lockapp.exe",
+    "snippingtool.exe",
+    "systemsettings.exe",
+    "windowsterminal.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "conhost.exe",
+    "msiexec.exe",
     "awcc.exe",
     "awccoverlay.exe",
+    "msiafterburner.exe",
+    "rtss.exe",
+    "rtsshooksloader64.exe",
+    "hwinfo64.exe",
+    "nvidia app.exe",
+    "nvidia overlay.exe",
+    "nvcontainer.exe",
+    "nvdisplay.container.exe",
+    "discord.exe",
+    "vlc.exe",
+    "potplayermini64.exe",
+    "spotify.exe",
+    "telegram.exe",
+    "whatsapp.exe",
+    "onedrive.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "epicgameslauncher.exe",
+    "epicwebhelper.exe",
+    "eadesktop.exe",
+    "eaapp.exe",
+    "ubisoftconnect.exe",
     "python.exe",
     "pythonw.exe",
 }
 
 
 def normalize_temp_control(value: str | None) -> str:
-    """Normalize AC CPU thermal policy to 'auto', 'game' (80-85C CPU-only), or 'uncapped'."""
+    """Normalize AC CPU thermal policy to 'auto' (Smart 80-85C in Games), 'game', or 'uncapped'."""
     raw = (value or "auto").strip().lower()
     if raw == "uncapped":
         return "uncapped"
     if raw in ("game", "85c", "80-85c", "80_85c", "75c", "cool"):
         return "game"
+    return "auto"
+
+
+def normalize_nvidia_gpu_mode(value: str | None) -> str:
+    """Normalize NVIDIA dGPU mode to 'auto' (OFF on battery, ON on AC), 'on', or 'off'."""
+    raw = (value or "auto").strip().lower()
+    if raw in ("on", "enable", "enabled"):
+        return "on"
+    if raw in ("off", "disable", "disabled"):
+        return "off"
     return "auto"
 
 
@@ -221,19 +270,22 @@ class PSPMSettings:
     performance_refresh_hz: int = 120
     battery_cpu_min_pct: int = 5
     battery_cpu_max_pct: int = 100
-    performance_cpu_min_pct: int = 100
+    performance_cpu_min_pct: int = 5
     performance_cpu_max_pct: int = 100
-    ac_14core_full_performance: bool = True
-    ac_temp_control: str = "auto"  # "auto" (80-85C CPU-only in games) | "game" (always 80-85C) | "uncapped"
+    ac_14core_full_performance: bool = False
+    ac_temp_control: str = "auto"  # "auto" (4100/3100 MHz CPU-only in games, RTX & FPS free) | "game" | "uncapped"
+    ac_native_passthrough: bool = True
+    ac_smart_cool_v3: bool = True
     ac_game_temp_min_c: int = 80
     ac_game_temp_max_c: int = 85
-    ac_game_p_freq_mhz: int = 3700
-    ac_game_e_freq_mhz: int = 2900
+    ac_game_p_freq_mhz: int = 4100
+    ac_game_e_freq_mhz: int = 3100
     ac_game_max_pct: int = 100
     ac_game_adaptive_cpu: bool = True
     enable_battery_saver_on_dc: bool = False
     manage_background_ecoqos: bool = False
     manage_gpu_preferences: bool = True
+    nvidia_gpu_mode: str = "auto"  # "auto" (OFF on Battery / ON on AC) | "on" | "off"
     browsers_on_nvidia_gpu: bool = False
     auto_boost_apps: bool = True
     show_notifications: bool = True
@@ -257,7 +309,18 @@ class PSPMSettings:
                 valid_fields = {f for f in cls.__dataclass_fields__}
                 filtered = {k: v for k, v in data.items() if k in valid_fields}
                 obj = cls(**filtered)
+                # Upgrade migration: ensure native Dynamic Boost scheduling & smooth 4100/3100 MHz CPU-only game cap
+                if not data.get("ac_smart_cool_v3", False):
+                    obj.ac_temp_control = "auto"
+                    obj.ac_14core_full_performance = False
+                    obj.performance_cpu_min_pct = 5
+                    obj.ac_game_p_freq_mhz = 4100
+                    obj.ac_game_e_freq_mhz = 3100
+                    obj.ac_game_max_pct = 100
+                    obj.ac_native_passthrough = True
+                    obj.ac_smart_cool_v3 = True
                 obj.ac_temp_control = normalize_temp_control(obj.ac_temp_control)
+                obj.nvidia_gpu_mode = normalize_nvidia_gpu_mode(obj.nvidia_gpu_mode)
                 obj.ac_game_temp_min_c = max(70, min(90, int(obj.ac_game_temp_min_c)))
                 obj.ac_game_temp_max_c = max(obj.ac_game_temp_min_c, min(95, int(obj.ac_game_temp_max_c)))
                 obj.ac_game_p_freq_mhz = max(2400, min(4600, int(obj.ac_game_p_freq_mhz)))

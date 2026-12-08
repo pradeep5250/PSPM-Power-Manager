@@ -25,10 +25,10 @@ PSPM 2.0 continuously monitors AC charger status via Windows `WM_POWERBROADCAST`
 | Feature | Battery Mode (Charger Disconnected) | Performance Mode (Charger Connected) |
 |---|---|---|
 | **Trigger** | Automatic (`WM_POWERBROADCAST` DC) | Automatic (`WM_POWERBROADCAST` AC) |
-| **Display Refresh Rate** | **60Hz** (zero-flicker skip if already 60Hz) | **120Hz** (zero-flicker skip if already 120Hz) |
-| **Windows Power Mode** | **Balanced** (drops to *Best Power Efficiency* only at `<= 25%` & idle) | **14-Core Full Performance** (zero-EPP, scheme-managed without parking overlay) |
-| **CPU Scaling** | `5% – 100%` (snappy everyday UI & multitasking) | **100% Unparked across all 14 Cores (6P + 8E / 20 Threads)**, `100%` Turbo Boost Policy |
-| **Hybrid GPU** | Native Windows Hybrid Graphics (no forced iGPU lock) | NVIDIA RTX 3050 freely available for demanding apps |
+| **Display Refresh Rate** | **60Hz** (held unchanged if a game is active on battery) | **120Hz** (zero-flicker skip if already 120Hz) |
+| **Windows Power Mode** | **Balanced** (DC clock guard `1400–1700 MHz` prevents EC BD PROCHOT lag) | **Native AC Balanced** (desktop uncapped; Smart CPU Cool `4100/3100 MHz` during games) |
+| **CPU Scaling** | `5% – 100%` (snappy everyday UI & multitasking) | Native Thread Director (`CPMINCORES=4`, `PERFBOOSTMODE=2`) keeping NVIDIA Dynamic Boost free for full FPS |
+| **Hybrid GPU** | **Auto-OFF**: NVIDIA RTX 3050 turned OFF in normal Battery use (**held ON mid-game** on sudden power cut to prevent crashes) | NVIDIA RTX 3050 automatically turned ON & completely uncontrolled (0 throttling) |
 | **Background Apps** | Windows 11 **EcoQoS** on non-essential updaters/launchers | Normal priority restored for all apps |
 
 ---
@@ -39,8 +39,9 @@ PSPM 2.0 continuously monitors AC charger status via Windows `WM_POWERBROADCAST`
 - **Zero-Flicker Display Switching**: Uses `win32api.ChangeDisplaySettingsEx` with full `DEVMODE` fields and driver-transition retries, skipping calls when already at the target refresh rate.
 - **Anti-Lag Everyday Responsiveness**: Keeps Windows animations, File Explorer, browser tab switching, and active foreground apps completely unthrottled.
 - **Safe Background EcoQoS**: Throttles only non-essential background apps (e.g., OneDrive, Discord, game launchers) via `SetProcessInformation` (`ProcessPowerThrottling`) while strictly protecting system, audio, security, and display services.
-- **14-Core Full Performance AC Mode**: Unparks 100% of both P-cores and E-cores (all 14 cores / 20 threads), clears Windows' throttled Best Performance overlay overrides, disables hetero containment, sets zero-EPP (`0%`) and `100%` Boost Policy across all processor classes, and auto-recovers if OEM/Windows services attempt to re-park cores.
-- **Auto 80–85°C CPU-Only Game Mode**: In **CPU Temp Control (`Auto` / `Game 80–85°C` / `Uncapped`)**, `Auto` keeps desktop/dev workloads uncapped across all 14 cores and automatically engages the smooth **80–85°C CPU-Only Game Mode** (keeps Turbo Boost enabled with `3700 MHz` P-core / `2900 MHz` E-core base caps, `100%` ceiling, all 14 cores/20 threads unparked, and optional closed-loop adaptive live CPU °C tuning) when a game runs, then restores uncapped turbo when the game closes. **Never throttles or controls GPU temperature** — the NVIDIA RTX 3050 runs unconstrained. Also supports hot-reloading `pspm_settings.json` across tray/GUI/CLI processes.
+- **FPS-Safe Smart CPU Cool Guard (`Smart Cool` / `Always Cool` / `Uncapped`)**: Keeps AC desktop workloads uncapped and automatically engages a smooth CPU-only frequency ceiling (`4100 MHz` P-core / `3100 MHz` E-core, `PERFBOOSTMODE=2` Aggressive, adaptive `3800–4400 MHz` via MSI Afterburner shared memory targeting `80–85°C`) when a game runs—preserving native Thread Director scheduling (`CPMINCORES=4`, `PROCTHROTTLEMIN=5`, `SCHEDPOLICY=5`) so NVIDIA Dynamic Boost and RTX 3050 run completely unconstrained for full gaming FPS.
+- **Auto Battery NVIDIA GPU Turn-OFF + Active-Game Anti-Crash Guard (`Auto` / `GPU ON` / `GPU OFF`)**: In `Auto` mode, PSPM turns OFF the physical NVIDIA RTX 3050 (`pnputil /disable-device`, after confirming Intel UHD is active) on normal Battery use and re-enables it on AC (recovering cleanly from Windows 11 Error 43 / code 50 via `/restart-device` + cross-process Mutex). If power suddenly cuts out while a game is actively running, PSPM **holds RTX 3050 ON and keeps Display Hz unchanged** until the game exits safely (+ 15s grace), and filters invalid D3 wake wattage spikes (`>160W`) plus PSPM/utility self-exclusions.
+- **Note on External Monitors (`Dell G15 5530`)**: The built-in HDMI 2.1 port is hardwired directly to the NVIDIA RTX 3050 (so it requires GPU ON); the USB-C DisplayPort 1.4 output routes via Intel UHD Graphics.
 - **Carbon Studio Multi-Tab UI & Floating HUD Notifications**: Sidebar-navigated Obsidian UI (`Overview`, `CPU & Game Tuning`, `Games & Apps`, `System & Logs`) with custom vector PIL icons (`pspm_icons.py`), live 60s CPU activity sparkline, 20-thread 14-core hardware matrix, interactive P/E-core MHz & battery sliders, browse-and-add Game `.exe` manager, Windows 11 dark titlebar + custom app icon, and non-focus-stealing Carbon-Glass floating toast HUD notifications (`pspm_toast.py`).
 
 ---
@@ -66,8 +67,8 @@ PSPM 2.0 continuously monitors AC charger status via Windows `WM_POWERBROADCAST`
 ## Quick Start
 
 ### Option 1: Windows App Installer (`PSPM2_Setup.exe`)
-1. Run `Build_Setup.bat` if `PSPM2_Setup.exe` is not yet built locally (requires `pyinstaller`, `psutil`, `pillow`, `pywin32`, `wmi`).
-2. Double-click `PSPM2_Setup.exe` (in the project folder or `dist\PSPM2_Setup.exe`).
+1. Download `PSPM2_Setup.exe` directly from the repository root (or run `Build_Setup.bat` locally with `pyinstaller`, `psutil`, `pillow`, `pywin32`, `wmi`).
+2. Double-click `PSPM2_Setup.exe`.
 3. Accept the License Agreement, keep or browse the user folder (`C:\Users\<Username>\AppData\Local\Programs\PSPM 2.0`), and click **Next -> Install**.
 4. Launch **PSPM 2.0** from your **Desktop** icon or **Windows Start Menu**, or uninstall anytime from **Control Panel -> Programs and Features** / **Windows Settings -> Installed Apps**.
 
@@ -92,6 +93,9 @@ python pspm_main.py --diag
 python pspm_main.py --once
 python pspm_main.py --temp auto --once
 python pspm_main.py --temp game --once
+python pspm_main.py --gpu auto --once
+python pspm_main.py --gpu off --once
+python pspm_main.py --gpu on --once
 python pspm_main.py --mode battery --once
 python pspm_main.py --mode performance --once
 python pspm_main.py --restore

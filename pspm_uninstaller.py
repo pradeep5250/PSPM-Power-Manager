@@ -22,6 +22,7 @@ from pspm_win_installer_utils import (
     read_installed_location,
     remove_shortcuts_and_startup,
     remove_uninstall_entry,
+    run_elevated_file,
     stop_running_pspm_processes,
 )
 
@@ -90,25 +91,52 @@ def _schedule_self_delete(install_dir: Path) -> None:
 
 
 def perform_uninstall(install_dir: Path, restore_defaults: bool = True) -> None:
-    stop_running_pspm_processes(exclude_self=True)
+    stop_running_pspm_processes(exclude_self=True, allow_uac_stop=False)
 
     app_exe = install_dir / "PSPM2.exe"
     if app_exe.exists():
-        if restore_defaults:
-            subprocess.run(
-                [str(app_exe), "--restore"],
-                capture_output=True,
-                timeout=15,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-        subprocess.run(
-            [str(app_exe), "--uninstall-startup"],
+        # Check if elevated PSPM2 processes, scheduled task, or disabled GPU require one single UAC call
+        q = subprocess.run(
+            ["schtasks", "/Query", "/TN", "PSPM2_AutoStart"],
             capture_output=True,
-            timeout=10,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        still_running = False
+        import psutil
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                if (proc.info["name"] or "").lower() == "pspm2.exe" and proc.info["pid"] not in (os.getpid(), os.getppid()):
+                    still_running = True
+                    break
+            except Exception:
+                continue
 
-    stop_running_pspm_processes(exclude_self=True)
+        if q.returncode == 0 or still_running:
+            params = "--restore --uninstall-startup" if restore_defaults else "--uninstall-startup"
+            if not run_elevated_file(app_exe, params, wait_ms=35000):
+                # User declined or UAC unavailable: attempt best-effort non-admin cleanup
+                subprocess.run(
+                    [str(app_exe), "--uninstall-startup"],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+        else:
+            if restore_defaults:
+                subprocess.run(
+                    [str(app_exe), "--restore"],
+                    capture_output=True,
+                    timeout=40,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            subprocess.run(
+                [str(app_exe), "--uninstall-startup"],
+                capture_output=True,
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+
+    stop_running_pspm_processes(exclude_self=True, allow_uac_stop=False)
     remove_shortcuts_and_startup()
     remove_uninstall_entry()
 

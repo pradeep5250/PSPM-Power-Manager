@@ -137,11 +137,53 @@ def create_shortcut(
         pythoncom.CoUninitialize()
 
 
-def stop_running_pspm_processes(exclude_self: bool = True) -> None:
+def run_elevated_file(target_exe: Path, args_str: str = "", wait_ms: int = 15000) -> bool:
+    """Run an executable with Windows UAC elevation and wait for completion."""
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", wintypes.ULONG),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIconOrMonitor", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+
+    sei = SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+    sei.fMask = 0x00000040
+    sei.lpVerb = "runas"
+    sei.lpFile = str(target_exe)
+    sei.lpParameters = args_str
+    sei.lpDirectory = str(target_exe.parent)
+    sei.nShow = 0
+
+    if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)):
+        return False
+    if sei.hProcess:
+        try:
+            if wait_ms > 0:
+                ctypes.windll.kernel32.WaitForSingleObject(sei.hProcess, wait_ms)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(sei.hProcess)
+    return True
+
+
+def stop_running_pspm_processes(exclude_self: bool = True, allow_uac_stop: bool = True) -> None:
     """Stop any running PSPM2.exe or pspm_main.py instances cleanly before file operations."""
     my_pid = os.getpid()
     parent_pid = os.getppid()
     targets = []
+    access_denied = False
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             pid = proc.info["pid"]
@@ -154,17 +196,33 @@ def stop_running_pspm_processes(exclude_self: bool = True) -> None:
                 Path(a).name in ("pspm_main.py", "pspm_toast.py") for a in argv_low[1:]
             )
             if is_pspm_exe or is_py_pspm:
-                proc.terminate()
-                targets.append(proc)
+                try:
+                    proc.terminate()
+                    targets.append(proc)
+                except psutil.AccessDenied:
+                    if is_pspm_exe:
+                        access_denied = True
         except Exception:
             continue
     if targets:
-        _, alive = psutil.wait_procs(targets, timeout=2.5)
+        try:
+            _, alive = psutil.wait_procs(targets, timeout=2.5)
+        except psutil.AccessDenied:
+            access_denied = True
+            alive = [p for p in targets if p.is_running()]
+        except Exception:
+            alive = []
         for proc in alive:
             try:
                 proc.kill()
+            except psutil.AccessDenied:
+                access_denied = True
             except Exception:
                 pass
+    if access_denied and allow_uac_stop:
+        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+        run_elevated_file(taskkill, "/F /IM PSPM2.exe", wait_ms=8000)
+        time.sleep(0.4)
 
 
 def calculate_folder_kb(folder: Path) -> int:

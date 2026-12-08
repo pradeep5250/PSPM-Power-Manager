@@ -6,17 +6,22 @@ import ctypes
 import logging
 import os
 import subprocess
+import sys
 import threading
 import time
 import winreg
+from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import psutil
 
 from pspm_config import (
+    BASE_DIR,
     CONFIG_FILE,
+    DATA_DIR,
     LOG_FILE,
     NON_GAME_GPU_APPS,
     OVERLAY_BALANCED,
@@ -27,6 +32,7 @@ from pspm_config import (
     SCHEME_BALANCED,
     PSPMSettings,
     load_initial_backup,
+    normalize_nvidia_gpu_mode,
     normalize_temp_control,
     save_initial_backup,
 )
@@ -271,6 +277,109 @@ class SystemSnapshot:
     game_e_freq_mhz: int = 2900
     game_temp_min_c: int = 80
     game_temp_max_c: int = 85
+    nvidia_gpu_mode: str = "auto"
+    nvidia_gpu_enabled: bool = True
+    nvidia_gpu_present: bool = True
+    is_admin: bool = False
+    nvidia_gpu_problem_code: int = 0
+    gpu_protected_app: Optional[str] = None
+
+
+def is_admin() -> bool:
+    """Return True if the current process runs with Windows Administrator privileges."""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def run_elevated_self(args_str: str, wait_ms: int = 15000) -> Tuple[bool, int]:
+    """Launch current app/script elevated via standard Windows UAC prompt and wait for completion."""
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", wintypes.ULONG),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIconOrMonitor", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+
+    if getattr(sys, "frozen", False):
+        exe = str(Path(sys.executable).resolve())
+        params = args_str
+        cwd = str(Path(exe).parent)
+    else:
+        py_exe = Path(sys.executable)
+        w_exe = py_exe.with_name("pythonw.exe")
+        exe = str(w_exe if w_exe.exists() else py_exe)
+        main_py = str(BASE_DIR / "pspm_main.py")
+        params = f'"{main_py}" {args_str}'.strip()
+        cwd = str(BASE_DIR)
+
+    sei = SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+    sei.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = exe
+    sei.lpParameters = params
+    sei.lpDirectory = cwd
+    sei.nShow = 0  # SW_HIDE
+
+    if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)):
+        return False, -1
+
+    exit_code = 0
+    if sei.hProcess:
+        try:
+            if wait_ms > 0:
+                kernel32.WaitForSingleObject(sei.hProcess, wait_ms)
+                code = wintypes.DWORD()
+                if kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(code)):
+                    exit_code = int(code.value)
+        finally:
+            kernel32.CloseHandle(sei.hProcess)
+    return True, exit_code
+
+
+def notify_running_tray_sync() -> bool:
+    """Ping running tray window (including elevated tray) to reload settings immediately."""
+    try:
+        hwnd = user32.FindWindowW("PSPM2TrayWindow", "PSPM 2.0")
+        if hwnd:
+            wm_sync = user32.RegisterWindowMessageW("PSPM2_SYNC_SETTINGS")
+            if wm_sync:
+                user32.PostMessageW(hwnd, wm_sync, 0, 0)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def is_tray_elevated_running() -> bool:
+    """Return True if an elevated background PSPM2 tray service is currently active."""
+    admin_pid_file = DATA_DIR / ".pspm_tray_admin"
+    if not admin_pid_file.exists():
+        return False
+    try:
+        pid = int(admin_pid_file.read_text(encoding="utf-8").strip())
+        if pid > 0 and psutil.pid_exists(pid):
+            proc = psutil.Process(pid)
+            nm = (proc.name() or "").lower()
+            if nm in ("pspm2.exe", "python.exe", "pythonw.exe", "py.exe"):
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def _run_hidden(cmd: List[str], timeout: float = 5.0) -> Tuple[int, str]:
@@ -469,6 +578,7 @@ class PSPMEngine:
         self._active_game_app: Optional[str] = None
         self._game_grace_until: float = 0.0
         self._ac_cool_active: bool = False
+        self._ac_native_restored: bool = False
         self._dynamic_game_p_mhz: Optional[int] = None
         self._dynamic_game_e_mhz: Optional[int] = None
         self._smoothed_cpu_temp: Optional[float] = None
@@ -476,6 +586,13 @@ class PSPMEngine:
         self._last_gpu_util: float = 0.0
         self._last_gpu_power: float = 0.0
         self._last_gpu_temp: Optional[float] = None
+        self._nvidia_instance_id: Optional[str] = None
+        self._igpu_instance_ids: List[str] = []
+        self._gpu_discovery_done: bool = False
+        self._last_gpu_enforce_ts: float = 0.0
+        self._gpu_retry_after: float = 0.0
+        self._last_power_ac: Optional[bool] = None
+        self._gpu_admin_warned: bool = False
         self._last_cpu_temp_poll: float = 0.0
         self._cached_cpu_temp: Optional[float] = None
         self._cached_cpu_temp_src: str = "Unavailable"
@@ -518,9 +635,15 @@ class PSPMEngine:
     def save_settings(self) -> None:
         """Persist settings and sync internal mtime so this instance does not self-reload."""
         self.settings.ac_temp_control = normalize_temp_control(self.settings.ac_temp_control)
+        self.settings.nvidia_gpu_mode = normalize_nvidia_gpu_mode(self.settings.nvidia_gpu_mode)
         self.settings.save()
         self._settings_mtime = self._get_config_mtime()
+        self._gpu_retry_after = 0.0
+        self._ac_native_restored = False
         self._reset_adaptive_game_clocks()
+
+    def reset_gpu_retry_backoff(self) -> None:
+        self._gpu_retry_after = 0.0
 
     def _log_event(self, msg: str, level: str = "info") -> None:
         getattr(logger, level)(msg)
@@ -587,13 +710,13 @@ class PSPMEngine:
         self._cached_bat_health = "Battery telemetry ready"
         return self._cached_bat_health
 
-    def get_active_boost_app(self) -> Optional[str]:
-        """Check if any creative/gaming app from app_boost_list is running (cached 10s)."""
+    def get_active_boost_app(self, force_scan: bool = False) -> Optional[str]:
+        """Check if any creative/gaming app from app_boost_list is running (cached 10s unless forced)."""
         if not self.settings.auto_boost_apps or not self.settings.app_boost_list:
             self._active_boost_app = None
             return None
         now = time.monotonic()
-        if (now - self._last_boost_scan_ts) < 10.0:
+        if not force_scan and (now - self._last_boost_scan_ts) < 10.0:
             return self._active_boost_app
         self._last_boost_scan_ts = now
         targets = {n.lower() for n in self.settings.app_boost_list}
@@ -630,68 +753,134 @@ class PSPMEngine:
                         idx += 1
                     except OSError:
                         break
+                    exe_low = val_name.lower()
                     exe_name = os.path.basename(val_name).lower()
-                    if exe_name.endswith(".exe") and exe_name not in NON_GAME_GPU_APPS:
+                    if not self._is_non_game_executable(exe_name, exe_low):
                         discovered.add(exe_name)
         except OSError:
             pass
         self._dx_game_names = discovered
         return discovered
 
-    def get_active_game_app(self) -> Optional[str]:
-        """Detect running games only (for Auto 80-85C CPU-only Game Mode) using known lists + active RTX 3050 foreground detection."""
+    @staticmethod
+    def _is_non_game_executable(nm_low: str, exe_low: str = "", pid: Optional[int] = None) -> bool:
+        if pid is not None and pid in (os.getpid(), os.getppid()):
+            return True
+        if not nm_low.endswith(".exe") or nm_low.startswith("pspm"):
+            return True
+        if nm_low in NON_GAME_GPU_APPS or nm_low in PROTECTED_PROCESSES:
+            return True
+        if exe_low and (
+            "\\windows\\" in exe_low
+            or "\\system32\\" in exe_low
+            or "\\syswow64\\" in exe_low
+            or "program files\\windowsapps" in exe_low
+            or "program files\\nvidia" in exe_low
+            or "program files (x86)\\nvidia" in exe_low
+            or "\\pspm 2.0\\" in exe_low
+            or "nvdisplay" in exe_low
+        ):
+            return True
+        return False
+
+    def _get_active_nvidia_render_app(self) -> Optional[str]:
+        """Check nvidia-smi for any active game/3D process holding RTX 3050 (only call when dGPU is healthy ON)."""
+        present, nv_on, _ = self.get_nvidia_gpu_state()
+        if not present or not nv_on:
+            return None
+        try:
+            rc, out = _run_hidden(["nvidia-smi", "-q", "-d", "PIDS"], timeout=2.2)
+            if rc == 0 and out:
+                for line in out.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("Name") and ":" in stripped:
+                        raw_path = stripped.split(":", 1)[1].strip()
+                        exe_low = raw_path.lower()
+                        nm = os.path.basename(raw_path)
+                        if not self._is_non_game_executable(nm.lower(), exe_low):
+                            return nm
+        except Exception:
+            pass
+        return None
+
+    def get_active_game_app(self, force_scan: bool = False) -> Optional[str]:
+        """Detect running games using known lists, DirectX registry, active GPU clients, and sustained GPU load."""
         now = time.monotonic()
-        if (now - self._last_game_scan_ts) < 5.0:
+        if not force_scan and (now - self._last_game_scan_ts) < 5.0:
             return self._active_game_app
         self._last_game_scan_ts = now
 
         targets = {n.lower() for n in self.settings.game_cool_list} | self._get_registered_dx_games()
+        prev_low = self._active_game_app.lower() if self._active_game_app else None
+        if prev_low and self._is_non_game_executable(prev_low):
+            self._active_game_app = None
+            prev_low = None
+
         found: Optional[str] = None
         for proc in psutil.process_iter(["name"]):
             try:
-                nm = (proc.info["name"] or "").lower()
-                if nm in targets:
-                    found = proc.info["name"]
+                raw_name = proc.info["name"] or ""
+                nm = raw_name.lower()
+                if nm in targets and not self._is_non_game_executable(nm):
+                    found = raw_name
                     break
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
 
-        # Fallback: detect any unknown foreground game actively pushing RTX 3050 >=35% or >=25W
-        if not found and (self._last_gpu_util >= 35.0 or self._last_gpu_power >= 25.0):
+        # Fallback 1: foreground non-utility app actively driving GPU (>=30% 3D util, never idle wattage alone)
+        if not found and self._last_gpu_util >= 30.0:
             fg_pid = self._get_foreground_pid()
             if fg_pid > 0:
                 try:
                     proc = psutil.Process(fg_pid)
                     nm = proc.name()
-                    nm_low = nm.lower()
                     exe_low = (proc.exe() or "").lower()
-                    is_sys = (
-                        "\\windows\\" in exe_low
-                        or "program files\\windowsapps" in exe_low
-                        or nm_low in NON_GAME_GPU_APPS
-                        or nm_low in PROTECTED_PROCESSES
-                    )
-                    if not is_sys and nm_low.endswith(".exe"):
+                    if not self._is_non_game_executable(nm.lower(), exe_low, pid=fg_pid):
                         found = nm
                 except Exception:
                     pass
 
+        # Fallback 2: check active RTX 3050 client processes on critical battery transitions or >=12% AC GPU usage
+        ac_now, _, _ = self.get_power_status()
+        if not found and (force_scan or (ac_now and self._last_gpu_util >= 12.0)):
+            found = self._get_active_nvidia_render_app()
+
+        # Keep an unlisted dynamic game protected while it remains an active RTX 3050 client (even paused at low %)
+        if not found and prev_low and prev_low not in targets:
+            nv_client = self._get_active_nvidia_render_app()
+            if nv_client and not self._is_non_game_executable(nv_client.lower()):
+                found = nv_client
+
         if found:
-            self._game_grace_until = now + 10.0
+            self._game_grace_until = now + 15.0
             if found != self._active_game_app:
-                t_min = self.settings.ac_game_temp_min_c
-                t_max = self.settings.ac_game_temp_max_c
-                self._log_event(f"Game detected: {found} -> {t_min}–{t_max}°C CPU-only game mode (GPU uncapped)")
+                mode_note = "Manual CPU Cap Active" if self.is_ac_game_mode_active() else "AC Free • Battery Auto-Off Protected"
+                self._log_event(f"Game detected: {found} ({mode_note})")
             self._active_game_app = found
         elif self._active_game_app and now < self._game_grace_until:
             return self._active_game_app
         else:
             if self._active_game_app:
-                self._log_event(f"Game closed ({self._active_game_app}) -> restoring uncapped 14-core AC")
+                ac, _, _ = self.get_power_status()
+                tail = "restoring uncapped 14-core AC" if ac else "battery eco ready"
+                self._log_event(f"Game closed ({self._active_game_app}) -> {tail}")
             self._active_game_app = None
         return self._active_game_app
 
+    def is_gpu_protected_workload_active(self, force_scan: bool = False) -> Optional[str]:
+        """Return active game or GPU creative app name that must NOT have RTX 3050 yanked or Hz switched."""
+        game = self.get_active_game_app(force_scan=force_scan)
+        if game:
+            return game
+        boost = self.get_active_boost_app(force_scan=force_scan)
+        if boost:
+            return boost
+        if force_scan:
+            return self._get_active_nvidia_render_app()
+        return None
+
     def is_ac_game_mode_active(self) -> bool:
+        """Enable CPU-only thermal cap when policy is 'game' or ('auto' while a game is running); 'uncapped' leaves CPU unconstrained."""
         policy = normalize_temp_control(self.settings.ac_temp_control)
         if policy == "game":
             return True
@@ -713,13 +902,13 @@ class PSPMEngine:
         t_min = int(self.settings.ac_game_temp_min_c)
         t_max = int(self.settings.ac_game_temp_max_c)
         if policy == "game":
-            return f"{t_min}–{t_max}°C Game Lock ({p_mhz}/{e_mhz} MHz • CPU Only)"
+            return f"Always {t_min}–{t_max}°C Cap ({p_mhz}/{e_mhz} MHz • RTX Free)"
         if policy == "uncapped":
-            return "Uncapped Max Boost"
+            return "Uncapped Max (CPU & RTX Free)"
         game = self.get_active_game_app()
         if game:
-            return f"Auto • {t_min}–{t_max}°C Game [{game} @ {p_mhz}/{e_mhz} MHz]"
-        return f"Auto • Uncapped ({t_min}–{t_max}°C CPU in Games)"
+            return f"Smart {t_min}–{t_max}°C [{game} @ {p_mhz}/{e_mhz} MHz • RTX Free]"
+        return f"Smart Auto (Uncapped Idle • {p_mhz}/{e_mhz} MHz in Games)"
 
     # ------------------------------------------------------------------
     # Display Refresh Rate (Zero-flicker check)
@@ -890,52 +1079,35 @@ class PSPMEngine:
             return None
 
     def _get_game_mode_params(self, max_freq_mhz: int = 0) -> Dict[str, int]:
-        """Single source of truth for CPU-only 80-85C Game Mode powercfg targets (never throttles GPU)."""
+        """CPU-only game temperature parameters preserving native Dynamic Boost & full 90+ FPS."""
         base_p, base_e = self._get_effective_game_clocks()
         p_cap = max_freq_mhz if max_freq_mhz > 0 else base_p
         e_cap = min(max_freq_mhz, base_e) if max_freq_mhz > 0 else base_e
-        max_pct = max(85, min(100, int(self.settings.ac_game_max_pct)))
-        # Keep Turbo Boost enabled (3 = Efficient Enabled) whenever P-core cap exceeds 2600 MHz base
-        boost_mode = 3 if (p_cap > 2600 and max_pct == 100) else 0
+        max_pct = max(95, min(100, int(self.settings.ac_game_max_pct)))
         return {
             "p_cap": int(p_cap),
             "e_cap": int(e_cap),
             "max_pct": max_pct,
-            "min_pct": 80,
-            "boost_mode": boost_mode,
-            "boost_pol": 85 if boost_mode else 0,
-            "epp": 10,
-            "latency_epp": 0,
-            "inc_thresh": 10,
-            "inc_pol": 2,
+            "min_pct": 5,           # Never pin idle cores at 80-100%; preserve GPU Dynamic Boost headroom
+            "boost_mode": 2,        # Keep Aggressive boost up to p_cap (never slow mode 3)
+            "boost_pol": 85,
+            "epp": 33,              # Balanced-responsive EPP so RTX 3050 keeps full power
+            "latency_epp": 100,
+            "inc_thresh": 60,
+            "inc_pol": 0,
         }
 
     def _is_ac_14core_drifted(self, game_mode: Optional[bool] = None) -> bool:
-        if game_mode is None:
-            game_mode = self.is_ac_game_mode_active()
-        if game_mode:
-            gp = self._get_game_mode_params()
-            expected = (
-                (CPMINCORES, 100),
-                (PERFBOOSTMODE, gp["boost_mode"]),
-                (PROCTHROTTLEMAX, gp["max_pct"]),
-                (PERFEPP, gp["epp"]),
-                (PERFBOOSTPOL, gp["boost_pol"]),
-                (PROCTHROTTLEMIN, gp["min_pct"]),
-                (PROCFREQMAX, gp["p_cap"]),
-                (HETEROCONTAINMENTPOLICY, 0),
-            )
-        else:
-            expected = (
-                (CPMINCORES, 100),
-                (PERFBOOSTMODE, 2),
-                (PROCTHROTTLEMAX, int(self.settings.performance_cpu_max_pct)),
-                (PERFEPP, 0),
-                (PERFBOOSTPOL, 100),
-                (PROCTHROTTLEMIN, 100),
-                (PROCFREQMAX, 0),
-                (HETEROCONTAINMENTPOLICY, 0),
-            )
+        if not self.settings.ac_14core_full_performance:
+            return False
+        gp = self._get_game_mode_params() if game_mode else None
+        expected = (
+            (CPMINCORES, 100),
+            (PERFBOOSTMODE, gp["boost_mode"] if gp else 2),
+            (PROCTHROTTLEMAX, gp["max_pct"] if gp else int(self.settings.performance_cpu_max_pct)),
+            (PERFEPP, gp["epp"] if gp else 0),
+            (PROCFREQMAX, gp["p_cap"] if gp else 0),
+        )
         return any(self._read_ac_setting_index(guid) != target for guid, target in expected)
 
     def _get_dc_settings(self, dc_freq: int, threshold: str) -> List[Tuple[str, str, str]]:
@@ -979,6 +1151,23 @@ class PSPMEngine:
         gp = self._get_game_mode_params(max_freq_mhz=max_freq_mhz) if game_mode else None
         p_cap = str(gp["p_cap"] if gp else max_freq_mhz)
         e_cap = str(gp["e_cap"] if gp else max_freq_mhz)
+        # In Smart Game Cooling without full_14core, keep stock native Thread Director / core parking
+        # and only apply the smooth CPU P/E frequency ceiling so RTX Dynamic Boost stays 100% free.
+        if game_mode and not self.settings.ac_14core_full_performance:
+            overrides = {
+                PROCFREQMAX: p_cap,
+                PROCFREQMAX_1: p_cap,
+                PROCFREQMAX_2: e_cap,
+                PROCTHROTTLEMAX: str(gp["max_pct"]),
+                PROCTHROTTLEMAX_1: str(gp["max_pct"]),
+                PROCTHROTTLEMAX_2: str(gp["max_pct"]),
+                PERFBOOSTMODE: str(gp["boost_mode"]),
+                PERFBOOSTPOL: str(gp["boost_pol"]),
+                PERFEPP: str(gp["epp"]),
+                PERFEPP_P: str(gp["epp"]),
+                PERFEPP_2: str(gp["epp"]),
+            }
+            return [(sub, guid, overrides.get(guid, val)) for sub, guid, val in self._get_native_ac_defaults()]
         if not full_14core and not game_mode:
             return [
                 (SUB_PROCESSOR, PROCTHROTTLEMIN, str(self.settings.performance_cpu_min_pct)),
@@ -1064,15 +1253,16 @@ class PSPMEngine:
     def _apply_ac_powercfg_settings(self, max_freq_mhz: int = 0, game_mode: Optional[bool] = None) -> None:
         if game_mode is None:
             game_mode = self.is_ac_game_mode_active()
-        full_14core = self.settings.ac_14core_full_performance or game_mode
-        # Best Performance overlay hard-overrides CPMINCORES=4% and PERFEPP=25%, so clear to Balanced/None when full 14-core or Game Mode is active
-        target_overlay = OVERLAY_BALANCED if full_14core else OVERLAY_BEST_PERFORMANCE
+        full_14core = self.settings.ac_14core_full_performance
+        backup = load_initial_backup()
+        target_overlay = OVERLAY_BALANCED if (full_14core or game_mode) else backup.get("overlay_guid", OVERLAY_BALANCED)
         self._ensure_overlay_settled(target_overlay)
         _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
         for sub, guid, val in self._get_ac_settings(full_14core, max_freq_mhz=max_freq_mhz, game_mode=game_mode):
             _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
         _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
         self._ac_cool_active = game_mode
+        self._ac_native_restored = False
 
     def _apply_game_freq_step(self, p_mhz: int, e_mhz: int) -> None:
         """Fast lightweight frequency ceiling update for CPU-only 80-85C adaptive loop."""
@@ -1115,15 +1305,15 @@ class PSPMEngine:
         new_p, new_e = cur_p, cur_e
 
         if temp >= 91.0:
-            new_p = max(2700, cur_p - 300)
-            new_e = max(2100, cur_e - 200)
+            new_p = max(3800, cur_p - 200)
+            new_e = max(2900, cur_e - 100)
         elif temp > t_max:
-            step_p = 200 if temp > (t_max + 1.5) else 100
-            new_p = max(2900, cur_p - step_p)
-            new_e = max(2200, cur_e - 100)
+            step_p = 150 if temp > (t_max + 1.5) else 100
+            new_p = max(3800, cur_p - step_p)
+            new_e = max(2900, cur_e - 100)
         elif temp < t_min:
-            step_p = 200 if temp < (t_min - 1.5) else 100
-            new_p = min(4500, cur_p + step_p)
+            step_p = 150 if temp < (t_min - 1.5) else 100
+            new_p = min(4400, cur_p + step_p)
             new_e = min(3400, cur_e + 100)
 
         if new_p != cur_p or new_e != cur_e:
@@ -1133,33 +1323,106 @@ class PSPMEngine:
                 f"[CPU {int(t_min)}–{int(t_max)}°C] CPU {temp:.1f}°C -> P/E cap {new_p}/{new_e} MHz (GPU uncontrolled)"
             )
 
+    @staticmethod
+    def _get_native_ac_defaults() -> List[Tuple[str, str, str]]:
+        """Standard stock Windows Balanced AC settings (uncapped CPU, native Dynamic Boost, zero throttling)."""
+        return [
+            (SUB_PROCESSOR, PROCTHROTTLEMIN, "5"),
+            (SUB_PROCESSOR, PROCTHROTTLEMIN_1, "5"),
+            (SUB_PROCESSOR, PROCTHROTTLEMIN_2, "5"),
+            (SUB_PROCESSOR, PROCTHROTTLEMAX, "100"),
+            (SUB_PROCESSOR, PROCTHROTTLEMAX_1, "100"),
+            (SUB_PROCESSOR, PROCTHROTTLEMAX_2, "100"),
+            (SUB_PROCESSOR, CPMINCORES, "4"),
+            (SUB_PROCESSOR, CPMINCORES_P, "0"),
+            (SUB_PROCESSOR, CPMAXCORES, "100"),
+            (SUB_PROCESSOR, CPMAXCORES_1, "100"),
+            (SUB_PROCESSOR, PERFINCTHRESH, "60"),
+            (SUB_PROCESSOR, PERFINCTHRESH_P, "60"),
+            (SUB_PROCESSOR, PERFINCPOL, "0"),
+            (SUB_PROCESSOR, PERFINCPOL_1, "3"),
+            (SUB_PROCESSOR, PERFEPP, "45"),
+            (SUB_PROCESSOR, PERFEPP_P, "45"),
+            (SUB_PROCESSOR, PERFEPP_2, "33"),
+            (SUB_PROCESSOR, PROCFREQMAX, "0"),
+            (SUB_PROCESSOR, PROCFREQMAX_1, "0"),
+            (SUB_PROCESSOR, PROCFREQMAX_2, "0"),
+            (SUB_PROCESSOR, PERFBOOSTMODE, "2"),
+            (SUB_PROCESSOR, PERFBOOSTPOL, "100"),
+            (SUB_PROCESSOR, ALLOW_THROTTLE, "2"),
+            (SUB_PROCESSOR, HETEROPOLICY, "0"),
+            (SUB_PROCESSOR, HETEROCONTAINMENTPOLICY, "1"),
+            (SUB_PROCESSOR, SCHEDPOLICY, "5"),
+            (SUB_PROCESSOR, SHORTSCHEDPOLICY, "5"),
+            (SUB_PROCESSOR, DISTRIBUTEUTIL, "0"),
+            (SUB_PROCESSOR, CPCONCURRENCY, "95"),
+            (SUB_PROCESSOR, CPHEADROOM, "50"),
+            (SUB_PROCESSOR, CPINCREASEPOL, "0"),
+            (SUB_PROCESSOR, LATENCYHINTUNPARK, "50"),
+            (SUB_PROCESSOR, LATENCYHINTUNPARK_1, "50"),
+            (SUB_PROCESSOR, LATENCYHINTEPP, "100"),
+            (SUB_PROCESSOR, LATENCYHINTEPP_1, "100"),
+            (SUB_PROCESSOR, LATENCYHINTEPP_2, "100"),
+            (SUB_PROCESSOR, LATENCYHINTPERF, "99"),
+            (SUB_PROCESSOR, LATENCYHINTPERF_1, "99"),
+            (SUB_PROCESSOR, LATENCYHINTPERF_2, "50"),
+            (SUB_PROCESSOR, SYSCOOLPOL, "1"),
+            (SUB_PCIEXPRESS, ASPM, "2"),
+            (SUB_DISK, NVME_LATENCY_TOL, "15"),
+            (SUB_WIFI, WIFI_POWER_SAVE, "0"),
+            (SUB_IE, JS_TIMER_FREQ, "1"),
+            (SUB_GRAPHICS, GPU_PREF_POLICY, "0"),
+        ]
+
+    def _restore_native_ac_defaults(self) -> None:
+        """Restore clean native Windows AC power settings so games, CPU turbo, voltage, and RTX run completely free."""
+        backup = load_initial_backup()
+        native_overlay = backup.get("overlay_guid", OVERLAY_BALANCED)
+        self._ensure_overlay_settled(native_overlay)
+        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+        for sub, guid, val in self._get_native_ac_defaults():
+            _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
+        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+        self._ac_cool_active = False
+        self._ac_prochot_cooled = False
+        self._ac_native_restored = True
+
     def _configure_powercfg_profile(self, mode: str) -> None:
-        """Apply hardware-level zero-lag AC/DC settings once per session (P-cores, E-cores, EPP, NVMe, Wi-Fi, PROCHOT guard)."""
+        """Apply DC battery powercfg protections; leave Plugged-In (AC) native & free unless manual cap is enabled."""
         if self._powercfg_initialized:
             return
         _, pct, _ = self.get_power_status()
         dc_freq = self._target_dc_freq_for_battery(pct)
         threshold = "100" if self.settings.enable_battery_saver_on_dc else "20"
-        game_mode = self.is_ac_game_mode_active() if mode == "performance" else False
-        full_14core = self.settings.ac_14core_full_performance or game_mode
-        if mode == "performance":
-            self._ensure_overlay_settled(OVERLAY_BALANCED if full_14core else OVERLAY_BEST_PERFORMANCE)
         _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
         for sub, guid, val in self._get_dc_settings(dc_freq, threshold):
             _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, sub, guid, val])
-        for sub, guid, val in self._get_ac_settings(full_14core, game_mode=game_mode):
-            _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
-        _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+
+        game_mode = self.is_ac_game_mode_active() if mode == "performance" else False
+        full_14core = self.settings.ac_14core_full_performance
+        if game_mode or full_14core:
+            if mode == "performance":
+                self._ensure_overlay_settled(OVERLAY_BALANCED)
+            for sub, guid, val in self._get_ac_settings(full_14core, game_mode=game_mode):
+                _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
+            _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+            self._ac_cool_active = game_mode
+            self._ac_native_restored = False
+            t_min, t_max = self.settings.ac_game_temp_min_c, self.settings.ac_game_temp_max_c
+            ac_mode_label = (
+                f"{t_min}–{t_max}°C Smart CPU Cap (RTX Free)"
+                if game_mode
+                else "14-core unparked AC"
+            )
+            self._log_event(f"Applied hardware-level tuning ({ac_mode_label}; DC cap: {dc_freq} MHz)")
+        else:
+            if not self._ac_native_restored:
+                self._restore_native_ac_defaults()
+            else:
+                _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+            self._log_event(f"Uncapped Native AC (DC cap: {dc_freq} MHz)")
         self._powercfg_initialized = True
         self._battery_freq_band = dc_freq
-        self._ac_cool_active = game_mode
-        t_min, t_max = self.settings.ac_game_temp_min_c, self.settings.ac_game_temp_max_c
-        ac_mode_label = (
-            f"{t_min}–{t_max}°C CPU-only game AC"
-            if game_mode
-            else ("14-core uncapped AC" if full_14core else "standard AC")
-        )
-        self._log_event(f"Applied hardware-level tuning ({ac_mode_label}; DC cap: {dc_freq} MHz)")
 
     def get_cores_summary(self) -> str:
         phys = psutil.cpu_count(logical=False) or 14
@@ -1180,19 +1443,415 @@ class PSPMEngine:
         return out
 
     # ------------------------------------------------------------------
-    # GPU Status & Safe Hybrid Graphics Preference
+    # GPU Hardware Control (Auto-OFF on Battery / Game-Safe Hold / Force ON/OFF) & Telemetry
     # ------------------------------------------------------------------
+    def _discover_display_adapters(self, force: bool = False) -> None:
+        if self._gpu_discovery_done and not force:
+            return
+        nv_id: Optional[str] = None
+        igpus: List[str] = []
+        try:
+            import pythoncom
+            import win32com.client
+
+            pythoncom.CoInitialize()
+            loc = svc = None
+            try:
+                loc = win32com.client.Dispatch("WbemScripting.SWbemLocator")
+                svc = loc.ConnectServer(".", r"root\cimv2")
+                for wql in (
+                    "SELECT Name, PNPDeviceID FROM Win32_VideoController",
+                    "SELECT Name, PNPDeviceID FROM Win32_PnPEntity WHERE PNPClass = 'Display'",
+                ):
+                    rows = row = None
+                    try:
+                        rows = svc.ExecQuery(wql)
+                        for row in rows:
+                            pnp_id = str(getattr(row, "PNPDeviceID", "") or "").strip()
+                            if not pnp_id:
+                                continue
+                            up = pnp_id.upper()
+                            if "PCI\\" not in up:
+                                continue
+                            if "VEN_10DE" in up and not nv_id:
+                                nv_id = pnp_id
+                            elif ("VEN_8086" in up or "VEN_1002" in up or "VEN_1022" in up) and pnp_id not in igpus:
+                                igpus.append(pnp_id)
+                    finally:
+                        row = rows = None
+                    if nv_id and igpus:
+                        break
+            finally:
+                svc = loc = None
+                pythoncom.CoUninitialize()
+        except Exception:
+            pass
+
+        if nv_id or igpus:
+            self._nvidia_instance_id = nv_id
+            self._igpu_instance_ids = igpus
+            self._gpu_discovery_done = True
+
+    @contextmanager
+    def _acquire_gpu_switch_mutex(self, timeout_ms: int = 8000):
+        """Serialize pnputil GPU toggles across tray, GUI, and CLI helpers."""
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        handle = k32.CreateMutexW(None, False, "Local\\PSPM2_GPU_Switch_Mutex")
+        if not handle:
+            yield True
+            return
+        acquired = False
+        try:
+            wait_rc = k32.WaitForSingleObject(handle, timeout_ms)
+            acquired = wait_rc in (0, 0x80)  # WAIT_OBJECT_0 / WAIT_ABANDONED
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    k32.ReleaseMutex(handle)
+                except Exception:
+                    pass
+            try:
+                k32.CloseHandle(handle)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _get_devnode_detail(instance_id: Optional[str]) -> Tuple[bool, bool, int, bool]:
+        """Return (present, healthy_started, problem_code, config_disabled) via cfgmgr32.dll."""
+        if not instance_id:
+            return False, False, 0, False
+        try:
+            cfgmgr = ctypes.windll.cfgmgr32
+            devinst = wintypes.DWORD()
+            rc1 = cfgmgr.CM_Locate_DevNodeW(ctypes.byref(devinst), instance_id, 0)
+            if rc1 != 0:
+                return False, False, 0, False
+            status = wintypes.ULONG()
+            prob = wintypes.ULONG()
+            rc2 = cfgmgr.CM_Get_DevNode_Status(ctypes.byref(status), ctypes.byref(prob), devinst, 0)
+            if rc2 != 0:
+                return True, False, 0, False
+
+            cfg_flags = 0
+            try:
+                reg_type = wintypes.ULONG()
+                val_buf = wintypes.DWORD()
+                buf_sz = wintypes.ULONG(ctypes.sizeof(val_buf))
+                # CM_DRP_CONFIGFLAGS = 0x0000000B, CONFIGFLAG_DISABLED = 0x00000001
+                rc3 = cfgmgr.CM_Get_DevNode_Registry_PropertyW(
+                    devinst, 0x0000000B, ctypes.byref(reg_type), ctypes.byref(val_buf), ctypes.byref(buf_sz), 0
+                )
+                if rc3 == 0:
+                    cfg_flags = int(val_buf.value)
+            except Exception:
+                cfg_flags = 0
+
+            prob_code = int(prob.value)
+            config_disabled = (prob_code == 22) or bool(cfg_flags & 0x1)
+            started = (status.value & 0x00000008) != 0  # DN_STARTED
+            healthy_started = (not config_disabled) and (prob_code == 0) and started
+            return True, healthy_started, prob_code, config_disabled
+        except Exception:
+            return False, False, 0, False
+
+    @staticmethod
+    def _devnode_enabled(instance_id: Optional[str]) -> Tuple[bool, bool]:
+        """Return (present, healthy_enabled) via Windows cfgmgr32.dll without spawning subprocesses."""
+        present, healthy_started, _, _ = PSPMEngine._get_devnode_detail(instance_id)
+        return present, healthy_started
+
+    def get_nvidia_gpu_status_detail(self) -> Tuple[bool, bool, int, bool, Optional[str]]:
+        """Return (present, healthy_started, problem_code, config_disabled, instance_id)."""
+        self._discover_display_adapters()
+        if not self._nvidia_instance_id:
+            return False, False, 0, False, None
+        present, healthy, prob, disabled = self._get_devnode_detail(self._nvidia_instance_id)
+        return present, healthy, prob, disabled, self._nvidia_instance_id
+
+    def get_nvidia_gpu_state(self) -> Tuple[bool, bool, Optional[str]]:
+        """Return (nvidia_present, nvidia_enabled, instance_id)."""
+        present, healthy, _, _, inst_id = self.get_nvidia_gpu_status_detail()
+        return present, healthy, inst_id
+
+    def has_active_igpu(self) -> bool:
+        """Safety check: never disable dGPU unless an integrated Intel/AMD GPU is actively driving the display."""
+        self._discover_display_adapters()
+        for igpu_id in self._igpu_instance_ids:
+            present, enabled = self._devnode_enabled(igpu_id)
+            if present and enabled:
+                return True
+        return False
+
+    def resolve_target_nvidia_gpu_on(self, profile: Optional[str] = None, force_scan: bool = False) -> bool:
+        mode = normalize_nvidia_gpu_mode(self.settings.nvidia_gpu_mode)
+        if mode == "on":
+            return True
+        if mode == "off":
+            return False
+        # In Auto mode:
+        # - Normal use: Battery turns OFF RTX 3050; AC turns it ON.
+        # - Anti-crash Game Guard: if RTX 3050 is currently ON and user is playing a game when AC cuts out
+        #   to Battery, hold RTX 3050 ON until the game exits cleanly. If already OFF on battery, keep OFF.
+        ac, _, _ = self.get_power_status()
+        prof = profile or self.active_profile or self.resolve_target_profile()
+        if ac and prof != "battery":
+            return True
+        present, currently_on, _, config_disabled, _ = self.get_nvidia_gpu_status_detail()
+        if present and not config_disabled and currently_on:
+            if self.is_gpu_protected_workload_active(force_scan=force_scan):
+                return True
+        return False
+
+    def _wait_devnode_target(self, inst_id: str, want_enable: bool, max_wait: float = 2.5) -> Tuple[bool, int, bool]:
+        deadline = time.monotonic() + max_wait
+        while True:
+            _, healthy, prob, disabled = self._get_devnode_detail(inst_id)
+            if want_enable and healthy:
+                return True, prob, disabled
+            if (not want_enable) and disabled:
+                return False, prob, disabled
+            if time.monotonic() >= deadline:
+                return healthy, prob, disabled
+            time.sleep(0.4)
+
+    def _pnputil_enable_with_recovery(self, inst_id: str, config_disabled: bool) -> Tuple[bool, int, str]:
+        """Enable or restart RTX 3050 cleanly, recovering from Win11 code-50 / Error-43 states."""
+        last_rc = 0
+        last_out = ""
+        if config_disabled:
+            last_rc, last_out = _run_hidden(["pnputil", "/enable-device", inst_id], timeout=35.0)
+            healthy, prob, still_disabled = self._wait_devnode_target(inst_id, True, max_wait=2.4)
+            if healthy:
+                return True, last_rc, last_out
+            if last_rc == 3010 or prob == 14:
+                return False, last_rc, last_out
+            # Win11 may return rc=50 ("Device is already enabled") while post-start failed; restart devnode
+            if last_rc == 50 or "already enabled" in last_out.lower() or not still_disabled:
+                last_rc, last_out = _run_hidden(["pnputil", "/restart-device", inst_id], timeout=35.0)
+                healthy, prob, still_disabled = self._wait_devnode_target(inst_id, True, max_wait=2.4)
+                if healthy:
+                    return True, last_rc, last_out
+        else:
+            # Already enabled in ConfigFlags but stuck in Problem state (e.g. Error 43 CM_PROB_FAILED_POST_START)
+            last_rc, last_out = _run_hidden(["pnputil", "/restart-device", inst_id], timeout=35.0)
+            healthy, prob, still_disabled = self._wait_devnode_target(inst_id, True, max_wait=2.4)
+            if healthy:
+                return True, last_rc, last_out
+
+        # Last-resort clean disable -> settle -> enable reset cycle (unless OS explicitly demands reboot)
+        if last_rc != 3010 and prob != 14:
+            _run_hidden(["pnputil", "/disable-device", inst_id], timeout=35.0)
+            time.sleep(1.5)
+            last_rc, last_out = _run_hidden(["pnputil", "/enable-device", inst_id], timeout=35.0)
+            healthy, prob, _ = self._wait_devnode_target(inst_id, True, max_wait=2.8)
+            if healthy:
+                return True, last_rc, last_out
+        return False, last_rc, last_out
+
+    def set_nvidia_gpu_hardware_state(
+        self,
+        enable: bool,
+        allow_uac: bool = False,
+        respect_game_guard: bool = True,
+    ) -> Tuple[bool, str]:
+        """Turn the physical NVIDIA GPU ON or OFF in Windows Device Manager safely."""
+        present, healthy_on, prob_code, config_disabled, inst_id = self.get_nvidia_gpu_status_detail()
+        if not present or not inst_id:
+            return False, "NVIDIA GPU device not found."
+        if enable and healthy_on:
+            return True, "NVIDIA RTX 3050 is already ON."
+        if (not enable) and config_disabled:
+            return True, "NVIDIA RTX 3050 is already OFF."
+
+        if not enable:
+            if not self.has_active_igpu():
+                msg = "Safety check: Intel/AMD integrated GPU is not active; refusing to turn off NVIDIA GPU."
+                self._log_event(msg, "warning")
+                return False, msg
+            if respect_game_guard:
+                protected = self.is_gpu_protected_workload_active(force_scan=True)
+                if protected:
+                    msg = f"Protected: Active game/GPU app ({protected}) — keeping RTX 3050 ON to prevent crash."
+                    return False, msg
+
+        if is_admin():
+            with self._acquire_gpu_switch_mutex(timeout_ms=8000) as acquired:
+                if not acquired:
+                    return False, "Another GPU switch operation is currently in progress."
+                _, healthy_on, prob_code, config_disabled, inst_id = self.get_nvidia_gpu_status_detail()
+                if not inst_id:
+                    return False, "NVIDIA GPU device not found."
+                if enable and healthy_on:
+                    return True, "NVIDIA RTX 3050 is already ON."
+                if (not enable) and config_disabled:
+                    return True, "NVIDIA RTX 3050 is already OFF."
+                if (not enable) and respect_game_guard:
+                    protected = self.is_gpu_protected_workload_active(force_scan=True)
+                    if protected:
+                        return False, f"Protected: Active game/GPU app ({protected}) — keeping RTX 3050 ON."
+
+                self._last_gpu_poll_ts = 0.0
+                if enable:
+                    ok, rc, out = self._pnputil_enable_with_recovery(inst_id, config_disabled)
+                    _, now_on, now_prob, _, _ = self.get_nvidia_gpu_status_detail()
+                    if ok or now_on:
+                        self._gpu_pref_initialized = False
+                        self._apply_gpu_preference("performance")
+                        self._gpu_admin_warned = False
+                        self._gpu_retry_after = 0.0
+                        self._log_event("NVIDIA RTX 3050 turned ON (Enabled)")
+                        return True, "NVIDIA RTX 3050 turned ON (Enabled)."
+                    reboot_needed = (rc == 3010 or now_prob == 14 or "reboot" in out.lower())
+                    self._gpu_retry_after = time.monotonic() + (120.0 if reboot_needed else 45.0)
+                    msg = (
+                        "NVIDIA RTX 3050 needs a Windows restart to clear driver Error "
+                        f"{now_prob or rc}."
+                        if reboot_needed
+                        else f"NVIDIA RTX 3050 enable returned code {rc} (DevNode Prob {now_prob})."
+                    )
+                    self._log_event(f"{msg} {out}".strip(), "warning")
+                    return False, out or msg
+
+                rc, out = _run_hidden(["pnputil", "/disable-device", inst_id], timeout=35.0)
+                _, now_prob, now_disabled = self._wait_devnode_target(inst_id, False, max_wait=2.0)
+                if now_disabled:
+                    self._last_gpu_temp = None
+                    self._last_gpu_util = 0.0
+                    self._last_gpu_power = 0.0
+                    self._gpu_admin_warned = False
+                    self._gpu_retry_after = 0.0
+                    self._log_event("NVIDIA RTX 3050 turned OFF (Completely Disabled)")
+                    return True, "NVIDIA RTX 3050 turned OFF (Completely Disabled)."
+                reboot_needed = (rc == 3010 or now_prob == 14 or "reboot" in out.lower())
+                self._gpu_retry_after = time.monotonic() + (120.0 if reboot_needed else 45.0)
+                msg = (
+                    "NVIDIA RTX 3050 disable pending reboot (close open GPU apps first)."
+                    if reboot_needed
+                    else (out or f"pnputil /disable-device returned code {rc}.")
+                )
+                self._log_event(f"NVIDIA GPU disable deferred ({rc}): {msg}", "warning")
+                return False, msg
+
+        if not allow_uac:
+            if not self._gpu_admin_warned:
+                self._gpu_admin_warned = True
+                self._log_event(
+                    "NVIDIA GPU hardware turn-off needs Administrator permission (use Setup or 'Enable Silent Auto-Off').",
+                    "warning",
+                )
+            return False, "Administrator permission required."
+
+        arg_str = f"--gpu-apply {'on' if enable else 'off'}"
+        launched, _ = run_elevated_self(arg_str, wait_ms=35000)
+        if not launched:
+            return False, "Administrator approval (UAC) was cancelled."
+        time.sleep(0.5)
+        _, now_on, now_prob, now_disabled, _ = self.get_nvidia_gpu_status_detail()
+        self._last_gpu_poll_ts = 0.0
+        if (enable and now_on) or ((not enable) and now_disabled):
+            if not enable:
+                self._last_gpu_temp = None
+                self._last_gpu_util = 0.0
+                self._last_gpu_power = 0.0
+            self._log_event(f"NVIDIA RTX 3050 turned {'ON' if enable else 'OFF'} (via UAC)")
+            return True, f"NVIDIA RTX 3050 turned {'ON' if enable else 'OFF'}."
+        return False, f"GPU state change did not complete (DevNode Error {now_prob}; close GPU apps or restart Windows if Error 43 persists)."
+
+    def _enforce_nvidia_gpu_policy(
+        self,
+        profile: str,
+        allow_uac: bool = False,
+        force_scan: bool = False,
+    ) -> None:
+        now = time.monotonic()
+        if not allow_uac:
+            if now < self._gpu_retry_after:
+                return
+            if (now - self._last_gpu_enforce_ts) < 4.0:
+                return
+        want_on = self.resolve_target_nvidia_gpu_on(profile, force_scan=force_scan)
+        present, currently_on, _, config_disabled, _ = self.get_nvidia_gpu_status_detail()
+        if not present:
+            return
+        if want_on and currently_on:
+            return
+        if (not want_on) and config_disabled:
+            return
+        self._last_gpu_enforce_ts = now
+        if not is_admin() and is_tray_elevated_running():
+            notify_running_tray_sync()
+            return
+        self.set_nvidia_gpu_hardware_state(want_on, allow_uac=allow_uac, respect_game_guard=True)
+
+    def apply_nvidia_gpu_mode(self, mode: str, allow_uac: bool = True) -> Tuple[bool, str]:
+        """Set nvidia_gpu_mode ('auto'|'on'|'off'), sync running tray, and enforce hardware GPU state."""
+        norm = normalize_nvidia_gpu_mode(mode)
+        if norm == "off":
+            protected = self.is_gpu_protected_workload_active(force_scan=True)
+            if protected:
+                return (
+                    False,
+                    f"Close active game/GPU app ({protected}) before turning OFF RTX 3050 to avoid crashing.",
+                )
+        self.settings.nvidia_gpu_mode = norm
+        self.save_settings()
+        want_on = self.resolve_target_nvidia_gpu_on(force_scan=True)
+        present, cur_on, _, cur_disabled, _ = self.get_nvidia_gpu_status_detail()
+        if not present:
+            return True, f"NVIDIA GPU policy set to {norm.upper()} (no NVIDIA device detected)."
+
+        already_matches = (want_on and cur_on) or ((not want_on) and cur_disabled)
+        if already_matches:
+            notify_running_tray_sync()
+            return True, f"NVIDIA GPU policy set to {norm.upper()}."
+
+        if is_admin():
+            return self.set_nvidia_gpu_hardware_state(want_on, allow_uac=False)
+
+        # If an elevated background tray is already running, notify it to switch without UAC
+        if notify_running_tray_sync():
+            for _ in range(12):
+                time.sleep(0.25)
+                _, now_on, _, now_disabled, _ = self.get_nvidia_gpu_status_detail()
+                if (want_on and now_on) or ((not want_on) and now_disabled):
+                    self._last_gpu_poll_ts = 0.0
+                    return True, f"NVIDIA GPU policy set to {norm.upper()}."
+
+        return self.set_nvidia_gpu_hardware_state(want_on, allow_uac=allow_uac)
+
     def get_gpu_summary(self) -> str:
-        """Query RTX 3050 sparingly so polling doesn't wake the dGPU from D3Cold sleep on battery."""
+        """Query RTX 3050 sparingly so polling doesn't wake dGPU on battery or when disabled."""
         now = time.monotonic()
         ac, _, _ = self.get_power_status()
-        ttl = 5.0 if ac else 25.0
-        if (now - self._last_gpu_poll_ts) < ttl:
+        present, nv_on, prob_code, config_disabled, _ = self.get_nvidia_gpu_status_detail()
+        ttl = 5.0 if (ac and nv_on) else 15.0
+        if (now - self._last_gpu_poll_ts) < ttl and not (
+            present and config_disabled and "TURNED OFF" not in self._cached_gpu_summary
+        ):
             return self._cached_gpu_summary
 
         self._last_gpu_poll_ts = now
-        if not ac:
-            # Avoid waking dGPU on battery via nvidia-smi unless needed; show live Intel 3D load
+        if present and config_disabled:
+            igpu_3d = self._gpu_monitor.get_peak_3d_load()
+            self._last_gpu_temp = None
+            self._last_gpu_util = 0.0
+            self._last_gpu_power = 0.0
+            self._cached_gpu_summary = f"Intel UHD ({igpu_3d:.0f}% 3D) | RTX 3050 (TURNED OFF)"
+            return self._cached_gpu_summary
+
+        if present and prob_code != 0 and not config_disabled:
+            igpu_3d = self._gpu_monitor.get_peak_3d_load()
+            self._last_gpu_temp = None
+            self._last_gpu_util = 0.0
+            self._last_gpu_power = 0.0
+            self._cached_gpu_summary = f"Intel UHD ({igpu_3d:.0f}% 3D) | RTX 3050 (Error {prob_code})"
+            return self._cached_gpu_summary
+
+        game_running = self.get_active_game_app() is not None
+        if not ac and not game_running:
+            # Avoid waking dGPU on idle battery via nvidia-smi; show live Intel 3D load
             igpu_3d = self._gpu_monitor.get_peak_3d_load()
             self._last_gpu_temp = None
             self._last_gpu_util = 0.0
@@ -1211,13 +1870,20 @@ class PSPMEngine:
         if rc == 0 and out:
             parts = [p.strip() for p in out.splitlines()[0].split(",")]
             if len(parts) >= 4:
+                pwr_display = f"{parts[3]}W"
                 try:
-                    self._last_gpu_util = float(parts[1])
+                    self._last_gpu_util = max(0.0, min(100.0, float(parts[1])))
                     self._last_gpu_temp = float(parts[2])
-                    self._last_gpu_power = float(parts[3])
+                    pwr_val = float(parts[3])
+                    # Guard against invalid D3cold wake wattage spikes (e.g. 749W) on laptop GPUs
+                    if 0.0 <= pwr_val <= 160.0:
+                        self._last_gpu_power = pwr_val
+                    else:
+                        self._last_gpu_power = 0.0
+                        pwr_display = "--W"
                 except ValueError:
                     pass
-                self._cached_gpu_summary = f"{parts[0]} | {parts[1]}% | {parts[2]}°C | {parts[3]}W"
+                self._cached_gpu_summary = f"{parts[0]} | {parts[1]}% | {parts[2]}°C | {pwr_display}"
                 return self._cached_gpu_summary
         self._cached_gpu_summary = "Intel UHD + RTX 3050 (Auto Hybrid)"
         return self._cached_gpu_summary
@@ -1355,8 +2021,11 @@ class PSPMEngine:
             return False, str(exc)
 
     def _apply_gpu_preference(self, mode: str) -> None:
-        """Assign NVIDIA RTX 3050 (GpuPreference=2) to CapCut, and optionally Chrome/Brave to stop 100% Intel UHD 3D lag."""
+        """Assign NVIDIA RTX 3050 (GpuPreference=2) to CapCut, and optionally Chrome/Brave when dGPU is active."""
         if self._gpu_pref_initialized:
+            return
+        present, nv_on, _ = self.get_nvidia_gpu_state()
+        if present and not nv_on:
             return
         try:
             browser_exes = (
@@ -1503,24 +2172,36 @@ class PSPMEngine:
             changed = self.reload_settings_if_changed()
             if changed:
                 force = True
+            ac, _, _ = self.get_power_status()
+            if self._last_power_ac is not None and ac != self._last_power_ac:
+                self._gpu_retry_after = 0.0
+                force = True
+            self._last_power_ac = ac
+
             target = self.resolve_target_profile()
             now = time.monotonic()
 
             if not force:
                 if target == self.active_profile:
-                    boost_app = self.get_active_boost_app() if target == "battery" else None
-                    desired_hz = (
-                        self.settings.performance_refresh_hz
-                        if (target == "performance" or boost_app)
-                        else self.settings.battery_refresh_hz
-                    )
-                    if self.get_current_refresh_hz() != desired_hz:
-                        self.set_refresh_rate(desired_hz)
                     if target == "battery":
+                        game_active = self.get_active_game_app()
+                        boost_app = self.get_active_boost_app()
+                        # Anti-crash guard: never change display Hz while a game is running on battery
+                        if not game_active:
+                            desired_hz = (
+                                self.settings.performance_refresh_hz
+                                if boost_app
+                                else self.settings.battery_refresh_hz
+                            )
+                            if self.get_current_refresh_hz() != desired_hz:
+                                self.set_refresh_rate(desired_hz)
                         self._check_anti_lag_boost()
-                        if self.settings.manage_background_ecoqos:
+                        if self.settings.manage_background_ecoqos and not game_active:
                             self.apply_background_policy("battery")
                     else:
+                        desired_hz = self.settings.performance_refresh_hz
+                        if self.get_current_refresh_hz() != desired_hz:
+                            self.set_refresh_rate(desired_hz)
                         self._check_ac_prochot_guard()
                     return target
                 if (now - self._last_switch_ts) < self.settings.debounce_seconds:
@@ -1533,50 +2214,61 @@ class PSPMEngine:
             self._lock.release()
 
     def _check_ac_prochot_guard(self) -> None:
-        """Keep 14 cores unlocked, apply Auto/80-85C CPU-only Game Mode, and recover safely from EC 0.40 GHz PROCHOT."""
-        self._gpu_monitor.collect()
-        if normalize_temp_control(self.settings.ac_temp_control) == "auto":
-            self.get_gpu_summary()
-        real_mhz = self._gpu_monitor.get_real_cpu_mhz()
-        cpu_pct = psutil.cpu_percent(interval=0.0)
-        now = time.monotonic()
+        """Manage CPU-only temperature ceiling in games while leaving RTX 3050 & Dynamic Boost completely free."""
+        self._enforce_nvidia_gpu_policy("performance", allow_uac=False)
         game_mode = self.is_ac_game_mode_active()
-        full_14core = self.settings.ac_14core_full_performance or game_mode
-        target_overlay = OVERLAY_BALANCED if full_14core else OVERLAY_BEST_PERFORMANCE
+        full_14core = self.settings.ac_14core_full_performance
 
-        if not self._ac_prochot_cooled and real_mhz > 0 and real_mhz < 850 and cpu_pct >= 20.0:
-            self._ac_prochot_cooled = True
-            self._ac_prochot_ts = now
-            self._ensure_overlay_settled(target_overlay)
-            for g in (PROCFREQMAX, PROCFREQMAX_1, PROCFREQMAX_2):
-                _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, g, "2600"])
-            _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
-            self._log_event(f"[PROCHOT GUARD] Detected {real_mhz:.0f} MHz on AC -> cooling at 2600 MHz base")
-        elif self._ac_prochot_cooled and (now - self._ac_prochot_ts) >= 30.0 and real_mhz >= 1500:
-            self._ac_prochot_cooled = False
-            self._apply_ac_powercfg_settings(max_freq_mhz=0, game_mode=game_mode)
-            self._log_event("[PROCHOT GUARD] Recovered -> restored AC CPU target")
-        elif not self._ac_prochot_cooled:
-            if game_mode != self._ac_cool_active:
-                if game_mode:
-                    self._dynamic_game_p_mhz = int(self.settings.ac_game_p_freq_mhz)
-                    self._dynamic_game_e_mhz = int(self.settings.ac_game_e_freq_mhz)
-                    self._smoothed_cpu_temp = None
-                    self._last_adaptive_step_ts = now
-                else:
-                    self._reset_adaptive_game_clocks()
-                self._apply_ac_powercfg_settings(max_freq_mhz=0, game_mode=game_mode)
-                t_min, t_max = self.settings.ac_game_temp_min_c, self.settings.ac_game_temp_max_c
+        if not game_mode and not full_14core:
+            if self._ac_cool_active:
+                self._reset_adaptive_game_clocks()
+                self._restore_native_ac_defaults()
+                self._log_event("Game exited -> restored Uncapped Native AC")
+            elif not self._ac_native_restored:
+                self._restore_native_ac_defaults()
+            return
+
+        now = time.monotonic()
+        if game_mode != self._ac_cool_active:
+            if game_mode:
+                self._dynamic_game_p_mhz = int(self.settings.ac_game_p_freq_mhz)
+                self._dynamic_game_e_mhz = int(self.settings.ac_game_e_freq_mhz)
+                self._smoothed_cpu_temp = None
+                self._last_adaptive_step_ts = now
+                self._apply_ac_powercfg_settings(max_freq_mhz=0, game_mode=True)
                 p_mhz, e_mhz = self._get_effective_game_clocks()
+                t_min, t_max = self.settings.ac_game_temp_min_c, self.settings.ac_game_temp_max_c
                 self._log_event(
-                    f"CPU Temp Control -> {f'{t_min}–{t_max}°C Game Mode ({p_mhz}/{e_mhz} MHz • GPU Free)' if game_mode else 'Uncapped 14-Core AC'}"
+                    f"CPU Cool Guard ({t_min}–{t_max}°C target) -> P/E {p_mhz}/{e_mhz} MHz (RTX Free)"
                 )
             else:
-                if game_mode:
-                    self._step_adaptive_cpu_temp(now)
-                if full_14core and (self.get_overlay_guid() != OVERLAY_BALANCED or self._is_ac_14core_drifted(game_mode)):
-                    self._apply_ac_powercfg_settings(max_freq_mhz=0, game_mode=game_mode)
-                    self._log_event("[14-Core Guard] Re-locked all 14 cores")
+                self._reset_adaptive_game_clocks()
+                self._apply_ac_powercfg_settings(max_freq_mhz=0, game_mode=False)
+                self._log_event("CPU Cool Guard ended -> restored AC Uncapped")
+            return
+
+        if game_mode:
+            self._step_adaptive_cpu_temp(now)
+
+        if full_14core:
+            self._gpu_monitor.collect()
+            real_mhz = self._gpu_monitor.get_real_cpu_mhz()
+            cpu_pct = psutil.cpu_percent(interval=0.0)
+            if not self._ac_prochot_cooled and real_mhz > 0 and real_mhz < 850 and cpu_pct >= 20.0:
+                self._ac_prochot_cooled = True
+                self._ac_prochot_ts = now
+                self._ensure_overlay_settled(OVERLAY_BALANCED)
+                for g in (PROCFREQMAX, PROCFREQMAX_1, PROCFREQMAX_2):
+                    _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, SUB_PROCESSOR, g, "2600"])
+                _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
+                self._log_event(f"[PROCHOT GUARD] Detected {real_mhz:.0f} MHz on AC -> cooling at 2600 MHz base")
+            elif self._ac_prochot_cooled and (now - self._ac_prochot_ts) >= 30.0 and real_mhz >= 1500:
+                self._ac_prochot_cooled = False
+                self._apply_ac_powercfg_settings(max_freq_mhz=0, game_mode=game_mode)
+                self._log_event("[PROCHOT GUARD] Recovered -> restored AC CPU target")
+            elif not self._ac_prochot_cooled and (self.get_overlay_guid() != OVERLAY_BALANCED or self._is_ac_14core_drifted(game_mode)):
+                self._apply_ac_powercfg_settings(max_freq_mhz=0, game_mode=game_mode)
+                self._log_event("[14-Core Guard] Re-locked all 14 cores")
 
     def _check_anti_lag_boost(self) -> None:
         """Adjust DC CPU cap with battery % and actively recover from 0.40 GHz PROCHOT."""
@@ -1609,25 +2301,34 @@ class PSPMEngine:
         if self.get_overlay_guid() != OVERLAY_BALANCED:
             self.set_overlay_guid(OVERLAY_BALANCED)
             self._log_event("Battery Mode -> Balanced (prevents 0.40 GHz throttle)")
+        self._enforce_nvidia_gpu_policy("battery", allow_uac=False)
 
     def _apply_profile(self, profile: str) -> None:
         self._log_event(f"Activating {profile.upper()} Mode...")
         self._anti_lag_boosted = False
         if profile == "battery":
             self.restore_background_processes()
-            boost_app = self.get_active_boost_app()
-            target_hz = self.settings.performance_refresh_hz if boost_app else self.settings.battery_refresh_hz
-            self.set_refresh_rate(target_hz)
+            game_active = self.get_active_game_app(force_scan=True)
+            boost_app = self.get_active_boost_app(force_scan=True)
+            if game_active:
+                self._log_event(
+                    f"Battery switch during active game ({game_active}) -> keeping RTX 3050 ON & display Hz unchanged"
+                )
+            else:
+                target_hz = self.settings.performance_refresh_hz if boost_app else self.settings.battery_refresh_hz
+                self.set_refresh_rate(target_hz)
             self._configure_powercfg_profile("battery")
             self.set_overlay_guid(OVERLAY_BALANCED)
-            self._apply_gpu_preference("battery")
-            self.apply_background_policy("battery")
+            self._enforce_nvidia_gpu_policy("battery", allow_uac=False, force_scan=True)
+            if not game_active:
+                self._apply_gpu_preference("battery")
+                self.apply_background_policy("battery")
         else:
             self.restore_background_processes()
             self.set_refresh_rate(self.settings.performance_refresh_hz)
-            if normalize_temp_control(self.settings.ac_temp_control) == "auto":
-                self.get_gpu_summary()
+            self._enforce_nvidia_gpu_policy("performance", allow_uac=False, force_scan=False)
             game_mode = self.is_ac_game_mode_active()
+            full_14core = self.settings.ac_14core_full_performance or game_mode
             if game_mode:
                 if self._dynamic_game_p_mhz is None or self._dynamic_game_e_mhz is None:
                     self._dynamic_game_p_mhz = int(self.settings.ac_game_p_freq_mhz)
@@ -1635,21 +2336,28 @@ class PSPMEngine:
                     self._last_adaptive_step_ts = time.monotonic()
             else:
                 self._reset_adaptive_game_clocks()
-            self._configure_powercfg_profile("performance")
-            self._apply_ac_powercfg_settings(
-                max_freq_mhz=2600 if self._ac_prochot_cooled else 0,
-                game_mode=game_mode,
-            )
-            self._apply_gpu_preference("performance")
+
+            if game_mode or full_14core:
+                self._configure_powercfg_profile("performance")
+                self._apply_ac_powercfg_settings(
+                    max_freq_mhz=2600 if self._ac_prochot_cooled else 0,
+                    game_mode=game_mode,
+                )
+            else:
+                # Plugged-In Free Mode: restore stock uncapped Windows AC defaults once and leave CPU/voltage/RTX free
+                if not self._powercfg_initialized:
+                    self._configure_powercfg_profile("performance")
+                elif not self._ac_native_restored:
+                    self._restore_native_ac_defaults()
         self.active_profile = profile
         if profile == "performance":
             if self._ac_cool_active:
                 t_min, t_max = self.settings.ac_game_temp_min_c, self.settings.ac_game_temp_max_c
-                label = f"PERFORMANCE ({t_min}–{t_max}°C CPU Game)"
+                label = f"PERFORMANCE ({t_min}–{t_max}°C Smart Cool • RTX Free)"
             elif self.settings.ac_14core_full_performance:
                 label = "PERFORMANCE (14-Core Max)"
             else:
-                label = "PERFORMANCE"
+                label = "PLUGGED-IN NATIVE (Full FPS)"
         else:
             label = "BATTERY"
         self._log_event(f"{label} Mode active.")
@@ -1690,58 +2398,18 @@ class PSPMEngine:
             (SUB_MULTIMEDIA, WHEN_PLAYING_VIDEO, "1"),
             (SUB_ENERGYSAVER, ESBATTTHRESHOLD, "20"),
         ]
-        defaults_ac = [
-            (SUB_PROCESSOR, PROCTHROTTLEMIN, "5"),
-            (SUB_PROCESSOR, PROCTHROTTLEMIN_1, "5"),
-            (SUB_PROCESSOR, PROCTHROTTLEMIN_2, "5"),
-            (SUB_PROCESSOR, PROCTHROTTLEMAX, "100"),
-            (SUB_PROCESSOR, PROCTHROTTLEMAX_1, "100"),
-            (SUB_PROCESSOR, PROCTHROTTLEMAX_2, "100"),
-            (SUB_PROCESSOR, CPMINCORES, "4"),
-            (SUB_PROCESSOR, CPMINCORES_P, "0"),
-            (SUB_PROCESSOR, CPMAXCORES, "100"),
-            (SUB_PROCESSOR, CPMAXCORES_1, "100"),
-            (SUB_PROCESSOR, PERFINCTHRESH, "60"),
-            (SUB_PROCESSOR, PERFINCTHRESH_P, "60"),
-            (SUB_PROCESSOR, PERFINCPOL, "0"),
-            (SUB_PROCESSOR, PERFINCPOL_1, "3"),
-            (SUB_PROCESSOR, PERFEPP, "45"),
-            (SUB_PROCESSOR, PERFEPP_P, "45"),
-            (SUB_PROCESSOR, PERFEPP_2, "33"),
-            (SUB_PROCESSOR, PROCFREQMAX, "0"),
-            (SUB_PROCESSOR, PROCFREQMAX_1, "0"),
-            (SUB_PROCESSOR, PROCFREQMAX_2, "0"),
-            (SUB_PROCESSOR, PERFBOOSTMODE, "2"),
-            (SUB_PROCESSOR, PERFBOOSTPOL, "60"),
-            (SUB_PROCESSOR, ALLOW_THROTTLE, "2"),
-            (SUB_PROCESSOR, HETEROPOLICY, "0"),
-            (SUB_PROCESSOR, HETEROCONTAINMENTPOLICY, "1"),
-            (SUB_PROCESSOR, SCHEDPOLICY, "5"),
-            (SUB_PROCESSOR, SHORTSCHEDPOLICY, "5"),
-            (SUB_PROCESSOR, DISTRIBUTEUTIL, "0"),
-            (SUB_PROCESSOR, CPCONCURRENCY, "95"),
-            (SUB_PROCESSOR, CPHEADROOM, "50"),
-            (SUB_PROCESSOR, CPINCREASEPOL, "0"),
-            (SUB_PROCESSOR, LATENCYHINTUNPARK, "50"),
-            (SUB_PROCESSOR, LATENCYHINTUNPARK_1, "50"),
-            (SUB_PROCESSOR, LATENCYHINTEPP, "100"),
-            (SUB_PROCESSOR, LATENCYHINTEPP_1, "100"),
-            (SUB_PROCESSOR, LATENCYHINTEPP_2, "100"),
-            (SUB_PROCESSOR, LATENCYHINTPERF, "99"),
-            (SUB_PROCESSOR, LATENCYHINTPERF_1, "99"),
-            (SUB_PROCESSOR, LATENCYHINTPERF_2, "50"),
-            (SUB_PROCESSOR, SYSCOOLPOL, "1"),
-            (SUB_PCIEXPRESS, ASPM, "2"),
-            (SUB_DISK, NVME_LATENCY_TOL, "15"),
-            (SUB_WIFI, WIFI_POWER_SAVE, "0"),
-            (SUB_IE, JS_TIMER_FREQ, "1"),
-        ]
+        defaults_ac = self._get_native_ac_defaults()
         for sub, guid, val in defaults_dc:
             _run_hidden(["powercfg", "/setdcvalueindex", SCHEME_BALANCED, sub, guid, val])
         for sub, guid, val in defaults_ac:
             _run_hidden(["powercfg", "/setacvalueindex", SCHEME_BALANCED, sub, guid, val])
         _run_hidden(["powercfg", "/setactive", SCHEME_BALANCED])
         self._powercfg_initialized = False
+        self._ac_native_restored = True
+        self._gpu_retry_after = 0.0
+        present, nv_on, prob_code, cfg_disabled, _ = self.get_nvidia_gpu_status_detail()
+        if present and (not nv_on or prob_code != 0 or cfg_disabled):
+            self.set_nvidia_gpu_hardware_state(True, allow_uac=True)
         self._apply_gpu_preference("performance")
         self._log_event("Windows defaults restored.")
 
@@ -1764,6 +2432,7 @@ class PSPMEngine:
             f"CPU Temp Control: {snap.ac_temp_status_str}",
             f"Memory (RAM): {snap.ram_used_gb:.1f} / {snap.ram_total_gb:.1f} GB ({snap.ram_percent:.0f}%)",
             f"GPU: {snap.gpu_summary}",
+            f"NVIDIA GPU Policy: {snap.nvidia_gpu_mode.upper()} (Enabled: {snap.nvidia_gpu_enabled} | Problem: {snap.nvidia_gpu_problem_code} | Protected: {snap.gpu_protected_app or 'None'} | Admin: {snap.is_admin})",
             f"App Boost Active: {snap.boost_app_name or 'None'}",
             f"Browsers -> RTX 3050: {self.settings.browsers_on_nvidia_gpu}",
             "",
@@ -1800,6 +2469,8 @@ class PSPMEngine:
                 overlay_label = "14-Core Full Performance (Uncapped)"
         cpu_temp_c, cpu_temp_src = self.get_cpu_temperature()
         gpu_summary = self.get_gpu_summary()
+        nv_present, nv_enabled, prob_code, _, _ = self.get_nvidia_gpu_status_detail()
+        protected_app = self.is_gpu_protected_workload_active()
         return SystemSnapshot(
             ac_connected=ac,
             battery_percent=pct,
@@ -1833,4 +2504,10 @@ class PSPMEngine:
             game_e_freq_mhz=e_mhz,
             game_temp_min_c=t_min,
             game_temp_max_c=t_max,
+            nvidia_gpu_mode=normalize_nvidia_gpu_mode(self.settings.nvidia_gpu_mode),
+            nvidia_gpu_enabled=nv_enabled,
+            nvidia_gpu_present=nv_present,
+            is_admin=is_admin() or is_tray_elevated_running(),
+            nvidia_gpu_problem_code=prob_code,
+            gpu_protected_app=protected_app,
         )

@@ -12,13 +12,14 @@ from typing import Callable, Optional, Tuple
 
 from PIL import Image, ImageDraw
 
-from pspm_config import APP_NAME, DATA_DIR, normalize_temp_control
-from pspm_engine import PSPMEngine
+from pspm_config import APP_NAME, DATA_DIR, normalize_nvidia_gpu_mode, normalize_temp_control
+from pspm_engine import PSPMEngine, is_admin, run_elevated_self
 from pspm_gui import PSPMDashboard
 from pspm_toast import show_toast_async
 
 WM_TRAYICON = win32con.WM_USER + 20
 WM_UPDATE_TRAY = win32con.WM_USER + 21
+WM_SYNC_SETTINGS = win32gui.RegisterWindowMessage("PSPM2_SYNC_SETTINGS")
 WM_POWERBROADCAST = 0x0218
 PBT_APMPOWERSTATUSCHANGE = 0x000A
 PBT_APMRESUMESUSPEND = 0x0007
@@ -36,6 +37,10 @@ ID_TOGGLE_AC_14CORE = 1009
 ID_TEMP_AUTO = 1010
 ID_TEMP_GAME = 1011
 ID_TEMP_UNCAPPED = 1012
+ID_GPU_AUTO = 1013
+ID_GPU_ON = 1014
+ID_GPU_OFF = 1015
+ID_GPU_ADMIN = 1016
 ID_RESTORE_DEFAULTS = 1005
 ID_EXIT = 1006
 
@@ -298,13 +303,13 @@ class PSPMTrayApp:
             menu,
             win32con.MF_STRING | (win32con.MF_CHECKED if t_mode == "auto" else 0),
             ID_TEMP_AUTO,
-            f"CPU Temp: Auto ({t_min}–{t_max}°C on Games)",
+            f"CPU Temp: Smart Cool ({t_min}–{t_max}°C in Games)",
         )
         win32gui.AppendMenu(
             menu,
             win32con.MF_STRING | (win32con.MF_CHECKED if t_mode == "game" else 0),
             ID_TEMP_GAME,
-            f"CPU Temp: Game Mode ({t_min}–{t_max}°C Lock)",
+            f"CPU Temp: Always {t_min}–{t_max}°C Cap",
         )
         win32gui.AppendMenu(
             menu,
@@ -312,6 +317,33 @@ class PSPMTrayApp:
             ID_TEMP_UNCAPPED,
             "CPU Temp: Uncapped Max Boost",
         )
+        g_mode = normalize_nvidia_gpu_mode(self.engine.settings.nvidia_gpu_mode)
+        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if g_mode == "auto" else 0),
+            ID_GPU_AUTO,
+            "NVIDIA GPU: Auto (OFF on Battery)",
+        )
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if g_mode == "on" else 0),
+            ID_GPU_ON,
+            "NVIDIA GPU: Force ON",
+        )
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING | (win32con.MF_CHECKED if g_mode == "off" else 0),
+            ID_GPU_OFF,
+            "NVIDIA GPU: Force OFF",
+        )
+        if not is_admin():
+            win32gui.AppendMenu(
+                menu,
+                win32con.MF_STRING,
+                ID_GPU_ADMIN,
+                "Enable Silent GPU Auto-Off (Admin)",
+            )
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(
             menu,
@@ -362,6 +394,10 @@ class PSPMTrayApp:
             self._update_tray_icon()
             return 0
 
+        if msg == WM_SYNC_SETTINGS:
+            self._evaluate_async(force=True)
+            return 0
+
         if msg == self._msg_taskbar_created:
             self._tray_added = False
             self._add_tray_icon()
@@ -372,7 +408,8 @@ class PSPMTrayApp:
             PBT_APMRESUMESUSPEND,
             PBT_APMRESUMEAUTOMATIC,
         ):
-            self._evaluate_async(force=(wparam != PBT_APMPOWERSTATUSCHANGE))
+            self.engine.reset_gpu_retry_backoff()
+            self._evaluate_async(force=True)
             return 1
 
         if msg == win32con.WM_TIMER and wparam == TIMER_ID_BOOT_CHECK:
@@ -432,11 +469,31 @@ class PSPMTrayApp:
                 self.engine.save_settings()
                 self.engine.evaluate_and_apply(force=True)
                 self._update_tray_icon()
+            elif cmd in (ID_GPU_AUTO, ID_GPU_ON, ID_GPU_OFF):
+                g_map = {
+                    ID_GPU_AUTO: "auto",
+                    ID_GPU_ON: "on",
+                    ID_GPU_OFF: "off",
+                }
+                chosen = g_map[cmd]
+
+                def _apply_gpu_async() -> None:
+                    self.engine.apply_nvidia_gpu_mode(chosen, allow_uac=True)
+                    if self.hwnd:
+                        try:
+                            win32gui.PostMessage(self.hwnd, WM_UPDATE_TRAY, 0, 0)
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_apply_gpu_async, daemon=True).start()
+            elif cmd == ID_GPU_ADMIN:
+                run_elevated_self("--authorize-admin-tray", wait_ms=0)
             elif cmd == ID_TOGGLE_ALERTS:
                 self.engine.settings.show_notifications = not self.engine.settings.show_notifications
                 self.engine.save_settings()
             elif cmd == ID_RESTORE_DEFAULTS:
                 self.engine.settings.mode_policy = "auto"
+                self.engine.settings.nvidia_gpu_mode = "auto"
                 self.engine.save_settings()
                 self.engine.restore_windows_defaults()
                 self._update_tray_icon()
@@ -450,6 +507,13 @@ class PSPMTrayApp:
                 win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (hwnd, 0))
             except Exception:
                 pass
+            if is_admin():
+                try:
+                    admin_pid = DATA_DIR / ".pspm_tray_admin"
+                    if admin_pid.exists():
+                        admin_pid.unlink()
+                except Exception:
+                    pass
             self.engine.restore_background_processes()
             win32gui.PostQuitMessage(0)
             return 0
@@ -478,6 +542,11 @@ class PSPMTrayApp:
             0, 0, 0, 0,
             0, 0, wc.hInstance, None,
         )
+        try:
+            # Allow medium-integrity Dashboard UI to trigger instant sync on elevated tray
+            ctypes.windll.user32.ChangeWindowMessageFilterEx(self.hwnd, WM_SYNC_SETTINGS, 1, None)
+        except Exception:
+            pass
 
         self._add_tray_icon()
 
